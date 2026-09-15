@@ -168,13 +168,13 @@ Tesseract only
 | `ocr_psm` | `6` | Segmentation mode |
 | `ocr_oem` | `1` | LSTM only |
 | `ocr_tessconfig` | _(empty)_ | Extra `-c key=value` opts |
-| `ocr_blacklist` | <code>|\@#¥§©®™°^~\</code> | Chars tesseract never emits |
+| `ocr_blacklist` | _(empty)_ | Chars tesseract never emits |
 
-Python backends (`rapidocr` / `easyocr` / `paddleocr`)
+EasyOCR
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `ocr_cuda` | `no` | `easyocr` CUDA |
+| `ocr_cuda` | `no` | Use CUDA |
 
 Custom backend
 

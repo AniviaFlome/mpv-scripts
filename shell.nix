@@ -9,7 +9,7 @@ pkgs.mkShell {
     socat
     tesseract
     ccache
-    (python313.withPackages (ps: with ps; [
+    (python3.withPackages (ps: with ps; [
       rapidocr-onnxruntime
       easyocr
       paddleocr

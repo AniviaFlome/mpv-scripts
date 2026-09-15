@@ -93,7 +93,7 @@ local opts = {
 	ocr_psm = 6,
 	ocr_oem = 1,
 	ocr_tessconfig = "",
-	ocr_blacklist = "|\\@#¥§©®™°^~\\",
+	ocr_blacklist = "",
 	-- python backends: rapidocr, easyocr, paddleocr
 	ocr_cuda = false,
 	-- custom backend
