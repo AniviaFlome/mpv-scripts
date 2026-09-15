@@ -377,12 +377,21 @@ local function render_popup_panel(display, header, anchor)
 	local ok_rc, rc = pcall(popup_ov.update, popup_ov)
 	local bg_data = ""
 	if ok_rc and rc and rc.x0 and rc.y0 and rc.x1 and rc.y1 then
+		local bg_x = math.floor(rc.x0 - pad_x)
+		local bg_w = math.ceil(rc.x1 - rc.x0 + 2 * pad_x)
+		if an == 8 or an == 2 then
+			local half = px - rc.x0 + pad_x
+			if half >= pad_x + 1 then
+				bg_w = math.ceil(half * 2)
+				bg_x = math.floor(px - half)
+			end
+		end
 		bg_data = build_bg_content(
 			7,
-			math.floor(rc.x0 - pad_x),
+			bg_x,
 			math.floor(rc.y0 - pad_y),
-			math.ceil(rc.x1 - rc.x0 + 2 * pad_x),
-			math.ceil(rc.y1 - rc.y0 + 2 * pad_y),
+			bg_w,
+			math.ceil(rc.y1 - rc.y0 + pad_y),
 			opts.color_bg,
 			util.ass_alpha(math.min(100, opts.bg_opacity + 25)),
 			math.max(1, math.floor(fs * 0.06)),

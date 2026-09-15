@@ -148,9 +148,20 @@ local function render()
 	if ok and rc and rc.x0 and rc.y0 and rc.x1 and rc.y1 and rc.x1 > rc.x0 and rc.y1 > rc.y0 then
 		local pad = math.floor(fs * 0.3)
 		local bx = math.floor(rc.x0 - pad)
-		local by = math.floor(rc.y0 - pad)
 		local bw = math.ceil(rc.x1 - rc.x0 + 2 * pad)
-		local bh = math.ceil(rc.y1 - rc.y0 + 2 * pad)
+		-- centered text renders centered on fx, but compute_bounds
+		-- over-reports the max edge on some libass builds (right edge up
+		-- to ~15px too far) while the min edge hugs ink: mirror the
+		-- trusted min edge around fx instead, so padding stays even.
+		local half = fx - rc.x0 + pad
+		if half >= pad + 1 then
+			bw = math.ceil(half * 2)
+			bx = math.floor(fx - half)
+		end
+		local by = math.floor(rc.y0 - pad)
+		-- rc.y1 carries libass bottom slack: pad only the trusted top,
+		-- the slack serves as bottom padding (see render.lua).
+		local bh = math.ceil(rc.y1 - rc.y0 + pad)
 		local nlines = #lines
 		last_layout = { y0 = rc.y0, lh = (rc.y1 - rc.y0) / nlines, nlines = nlines }
 		local bord = string.format("%.1f", math.max(1, math.floor(fs * 0.06)))

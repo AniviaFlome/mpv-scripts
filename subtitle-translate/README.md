@@ -82,7 +82,7 @@ Dictionary popup
 | `popup_font_size` | `32` | |
 | `popup_offset` | `18` | |
 | `popup_padding_x` | `0.35` | |
-| `popup_padding_y` | `0.12` | |
+| `popup_padding_y` | `0.3` | |
 
 Prefetch and cache
 
