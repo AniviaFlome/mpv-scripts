@@ -7,19 +7,22 @@ local M = {}
 
 local opts = nil
 local req_seq = 0
+local req_gen = 0
 local NEUTRAL_UA = "mpv-subtitle-translate/1.0"
 local BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0"
-local TURENG_MAX_LINES = 8
 
 function M.init(o)
 	opts = o
 end
 
-function M.cancel_requests() end
+function M.cancel_requests()
+	req_gen = req_gen + 1
+end
 
 local function http_request(def, cb)
 	req_seq = req_seq + 1
 	local seq = req_seq
+	local gen = req_gen
 	local tm = tonumber(def.timeout) or 10
 	local args = { "curl", "-sS", "-L", "--compressed", "--max-time", tostring(tm), "-A", def.ua or NEUTRAL_UA }
 	if def.headers then
@@ -29,7 +32,6 @@ local function http_request(def, cb)
 		end
 	end
 	if def.body then
-		-- --data-raw: body starting with @ stays literal
 		args[#args + 1] = "--data-raw"
 		args[#args + 1] = def.body
 	end
@@ -44,6 +46,10 @@ local function http_request(def, cb)
 		capture_stderr = true,
 		playback_only = false,
 	}, function(success, result, err)
+		if gen ~= req_gen then
+			cb(nil, "cancelled")
+			return
+		end
 		if not success or not result or result.status ~= 0 then
 			local killed = type(result) == "table" and type(result.status) == "number" and result.status < 0
 			if killed and not def._retried then
@@ -53,6 +59,10 @@ local function http_request(def, cb)
 				end
 				def._retried = true
 				mp.add_timeout(1.5, function()
+					if gen ~= req_gen then
+						cb(nil, "cancelled")
+						return
+					end
 					http_request(def, cb)
 				end)
 				return
@@ -198,7 +208,14 @@ end
 
 providers.mymemory = {
 	sentence = function(text, cb)
-		local q = text:len() > 480 and text:sub(1, 480) or text
+		local q = text
+		if #q > 480 then
+			q = q:sub(1, 480)
+			-- never split a multibyte char at the cut
+			while #q > 0 and q:byte(-1) >= 0x80 and q:byte(-1) < 0xC0 do
+				q = q:sub(1, -2)
+			end
+		end
 		local url = "https://api.mymemory.translated.net/get?q="
 			.. util.url_encode(q)
 			.. "&langpair="
@@ -654,8 +671,6 @@ local function cambridge_fetch_dataset(dataset, prefix, cb)
 end
 
 local function cambridge_suggest(prefix, cb)
-	-- english-turkish set thin for some prefixes; merge with monolingual english set
-	-- turkish->english autocomplete unsupported upstream; returns empty fast
 	local primary = (opts.lang_from == "tr") and "turkish-english" or "english-turkish"
 	cambridge_fetch_dataset(primary, prefix, function(first)
 		if primary == "english" then
@@ -852,7 +867,6 @@ function M.suggest(prefix, cb)
 	elseif source == "tureng" then
 		tureng_suggest(prefix, with_wiktionary_union)
 	else
-		-- reverso + unknown: generic fallback only
 		wiktionary_suggest(prefix, function(items, err)
 			done(items, err)
 		end)

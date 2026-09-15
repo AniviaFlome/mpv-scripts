@@ -331,13 +331,7 @@ M.register_backend("tesseract", {
 	recognize = function(image_path, cb)
 		local bin = tesseract_bin()
 		if not bin_available(bin) then
-			cb(
-				nil,
-				"tesseract binary '"
-					.. bin
-					.. "' not found in PATH — run mpv from nix-shell (tesseract is in shell.nix) "
-					.. "or set ocr_tesseract_bin to its absolute path"
-			)
+			cb(nil, "tesseract binary '" .. bin .. "' not found in PATH.")
 			return
 		end
 		local lang = ocr_lang_tesseract()
@@ -362,9 +356,7 @@ M.register_backend("tesseract", {
 			if not success or not result or result.status ~= 0 then
 				local detail = util.trim((result and result.stderr) or err or "")
 				if detail == "" then
-					detail = "could not start '"
-						.. bin
-						.. "' (removed from PATH after startup?) — run mpv from nix-shell or set ocr_tesseract_bin"
+					detail = "could not start '" .. bin .. "'"
 				elseif detail:find("Error opening data file", 1, true) then
 					detail = "tesseract language data missing for '" .. lang .. "' (tesseract --list-langs)"
 				end
@@ -384,7 +376,7 @@ M.register_backend("custom", {
 	recognize = function(image_path, cb)
 		local tpl = util.trim(opts.ocr_command or "")
 		if tpl == "" then
-			cb(nil, "ocr_command is empty (set it to use backend=custom)")
+			cb(nil, "ocr_command is empty.")
 			return
 		end
 		local cmd = tpl:gsub("{image}", image_path):gsub("{lang}", ocr_lang_tesseract())
@@ -398,7 +390,7 @@ M.register_backend("custom", {
 			if not success or not result or result.status ~= 0 then
 				local detail = util.trim((result and result.stderr) or err or "")
 				if detail == "" then
-					detail = "custom ocr command failed to start (check ocr_command)"
+					detail = "custom ocr command failed to start."
 				end
 				cb(nil, detail)
 				return
@@ -409,7 +401,7 @@ M.register_backend("custom", {
 })
 
 local function python_one_shot(python_code, image_path, missing_hint, cb)
-	local bin = "python3" -- on PATH: nix-shell env python, venv, or system
+	local bin = "python3" -- from PATH
 	if not bin_available(bin) then
 		cb(nil, "python3 not found in PATH")
 		return
@@ -428,7 +420,7 @@ local function python_one_shot(python_code, image_path, missing_hint, cb)
 				return
 			end
 			if detail == "" then
-				detail = "could not start 'python3' (removed from PATH after startup?)"
+				detail = "could not start 'python3'"
 			elseif #detail > 300 then
 				-- frameworks warn noisily first; the real error is last
 				detail = "…" .. detail:sub(-300)
@@ -505,7 +497,7 @@ M.register_backend("rapidocr", {
 			"import sys;from rapidocr_onnxruntime import RapidOCR;e=RapidOCR();r,_=e(sys.argv[1]);"
 				.. "print(' '.join([t[1] for t in (r or []) if len(t)>1 and t[1]]))",
 			image_path,
-			"rapidocr not installed (needs python package 'rapidocr_onnxruntime')",
+			"rapidocr not installed.",
 			cb
 		)
 	end,
@@ -524,7 +516,7 @@ M.register_backend("easyocr", {
 				.. ",quantize=True);"
 				.. "print(' '.join(r.readtext(sys.argv[1],detail=0)))",
 			image_path,
-			"easyocr not installed (needs python package 'easyocr' plus torch, ~500MB+)",
+			"easyocr not installed.",
 			cb
 		)
 	end,
@@ -541,7 +533,7 @@ M.register_backend("paddleocr", {
 				.. "r=e.predict(sys.argv[1]);"
 				.. "print(' '.join([t for res in (r or []) for t in res.get('rec_texts',[])]))",
 			image_path,
-			"paddleocr not installed (needs python packages 'paddleocr' + 'paddlepaddle'; "
+			"paddleocr not installed."
 				.. "lang codes vary by version — override with ocr_lang)",
 			function(text, err)
 				if err then

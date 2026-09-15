@@ -25,8 +25,6 @@ local last_open_at = 0
 local suppress_char = nil
 local suppress_until = 0
 
-local PREVIEW_DEBOUNCE = 0.4
-
 local close_ui
 
 local function pin_changed()

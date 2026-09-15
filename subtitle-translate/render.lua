@@ -231,19 +231,19 @@ local function render_popup_panel(display, header, anchor)
 	end
 	local box_w, box_h
 	if rc and rc.x1 and rc.x0 and rc.y1 and rc.y0 then
-		local header_extra = (header and header ~= "") and math.ceil((header_fs - fs) * 0.58 * header:len()) or 0
+		local header_extra = (header and header ~= "") and math.ceil((header_fs - fs) * 0.58 * util.utf8_len(header)) or 0
 		box_w = math.floor(rc.x1 - rc.x0 + 2 * pad_x + header_extra)
 		box_h = math.floor(rc.y1 - rc.y0 + 2 * pad_y)
 	else
 		local est_max = 0
 		if header and header ~= "" then
-			local est = header:len() * header_fs * 0.58
+			local est = util.utf8_len(header) * header_fs * 0.58
 			if est > est_max then
 				est_max = est
 			end
 		end
 		for _, d in ipairs(display) do
-			local est = d.text:len() * fs * 0.58
+			local est = util.utf8_len(d.text) * fs * 0.58
 			if est > est_max then
 				est_max = est
 			end

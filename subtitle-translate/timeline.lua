@@ -295,6 +295,9 @@ local function selected_sub_track()
 	end
 	return nil
 end
+local QUOTA_PAUSE_SECS = 300 -- real quota/rate-limit responses
+local EDGE_PAUSE_SECS = 60 -- edge rejections (bot checks, 403s): retry sooner
+
 local function is_quota_error(err)
 	if type(err) ~= "string" then
 		return false
@@ -307,8 +310,14 @@ local function is_quota_error(err)
 		or e:find("too many requests", 1, true) ~= nil
 		or e:find("over_query", 1, true) ~= nil
 		or e:find("daily limit", 1, true) ~= nil
-		-- edge rejections: no retry can fix
-		or e:find("forbidden", 1, true) ~= nil
+end
+
+local function is_edge_rejection(err)
+	if type(err) ~= "string" then
+		return false
+	end
+	local e = err:lower()
+	return e:find("forbidden", 1, true) ~= nil
 		or e:find("403", 1, true) ~= nil
 		or e:find("blocked", 1, true) ~= nil
 		or e:find("bot check", 1, true) ~= nil
@@ -326,15 +335,16 @@ function M.quota_eta_min(provider)
 end
 
 function M.report_quota(err, provider)
-	if not is_quota_error(err) then
+	local pause = is_quota_error(err) and QUOTA_PAUSE_SECS or (is_edge_rejection(err) and EDGE_PAUSE_SECS or nil)
+	if not pause then
 		return false
 	end
 	provider = provider or (opts and opts.provider)
 	local now = mp.get_time()
 	if now >= (tl.quota_until[provider] or 0) then
-		util.log("prefetch paused 5 min (" .. tostring(provider) .. "): " .. tostring(err))
+		util.log("prefetch paused " .. math.floor(pause / 60 + 0.5) .. " min (" .. tostring(provider) .. "): " .. tostring(err))
 	end
-	tl.quota_until[provider] = now + 300
+	tl.quota_until[provider] = now + pause
 	return true
 end
 
@@ -376,7 +386,7 @@ local function prefetch_step()
 			providers.lookup("sentence", entry.text, function(_, err)
 				tl.inflight[entry.text] = nil
 				tl.active = tl.active - 1
-				if err then
+				if err and err ~= "cancelled" then
 					if not M.report_quota(err) and opts.verbose then
 						util.log("prefetch failed: " .. err)
 					end

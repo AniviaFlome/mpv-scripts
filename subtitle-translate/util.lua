@@ -8,6 +8,38 @@ function M.trim(s)
 	return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+-- codepoint count for display-width estimates; byte :len() overcounts
+-- multibyte text (Turkish accented chars, CJK) by 2-3x
+function M.utf8_len(s)
+	if type(s) ~= "string" then
+		return 0
+	end
+	local _, n = s:gsub("[^\128-\191]", "")
+	return n
+end
+
+-- first n codepoints; byte :sub would cut a multibyte char in half
+function M.utf8_sub(s, n)
+	if type(s) ~= "string" or n <= 0 then
+		return ""
+	end
+	local pos, count, len = 1, 0, #s
+	while pos <= len and count < n do
+		local b = s:byte(pos)
+		if b >= 0xF0 then
+			pos = pos + 4
+		elseif b >= 0xE0 then
+			pos = pos + 3
+		elseif b >= 0xC2 then
+			pos = pos + 2
+		else
+			pos = pos + 1
+		end
+		count = count + 1
+	end
+	return s:sub(1, pos - 1)
+end
+
 function M.url_encode(s)
 	return (s:gsub("[^%w%-_.~]", function(c)
 		return string.format("%%%02X", c:byte())

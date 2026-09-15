@@ -551,6 +551,9 @@ show_word_popup = function(word, mx, my)
 	record_search(word)
 
 	providers.lookup_word(word, function(source, res, err)
+		if err == "cancelled" then
+			return
+		end
 		if seq ~= hover.seq or hover.idx == nil or not source then
 			return
 		end
@@ -589,6 +592,9 @@ local function lookup_searched_word(text)
 	local seq = search_seq
 	record_search(word)
 	providers.lookup_word(word, function(source, res, err)
+		if err == "cancelled" then
+			return
+		end
 		if seq ~= search_seq or not source then
 			return
 		end
@@ -824,10 +830,10 @@ local function dict_bindings_deactivate()
 		mp.remove_key_binding("st_word_click")
 	end)
 	pcall(function()
-		mp.remove_key_binding("st_wheel_down")
+		mp.remove_key_binding("st_wheel_up")
 	end)
 	pcall(function()
-		mp.remove_key_binding("st_word_click")
+		mp.remove_key_binding("st_wheel_down")
 	end)
 end
 
@@ -1040,7 +1046,7 @@ local function translate_ocr_text(text, backend)
 	line_ui.seq = line_ui.seq + 1
 	local seq = line_ui.seq
 	if opts.verbose then
-		log("ocr: translating (" .. tostring(backend or opts.ocr_backend) .. "): " .. text:sub(1, 80))
+		log("ocr: translating (" .. tostring(backend or opts.ocr_backend) .. "): " .. util.utf8_sub(text, 80))
 	end
 	providers.lookup("sentence", text, function(res, err)
 		if seq ~= line_ui.seq or line_ui.text ~= text then
@@ -1113,7 +1119,7 @@ end
 
 local function on_sub_change_inner(_name, text)
 	if opts.verbose then
-		log("sub-text changed: " .. (text and util.trim(text):sub(1, 40) or "nil"))
+		log("sub-text changed: " .. (text and util.utf8_sub(util.trim(text), 40) or "nil"))
 	end
 	hover.sub = nil
 	hover.layout = nil

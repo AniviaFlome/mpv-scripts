@@ -116,20 +116,29 @@ function M.wrap_words(text, max_cols)
 		else
 			for word in hard:gmatch("%S+") do
 				local pieces = {}
-				if word:len() <= max_cols then
+				if util.utf8_len(word) <= max_cols then
 					pieces[1] = word
 				else
-					local rest = word
-					while rest:len() > max_cols do
-						pieces[#pieces + 1] = rest:sub(1, max_cols)
-						rest = rest:sub(max_cols + 1)
+					-- split long words by codepoint so multibyte chars
+					-- are never cut in half (byte :sub would corrupt them)
+					local buf, clen = {}, 0
+					local function flush()
+						if #buf > 0 then
+							pieces[#pieces + 1] = table.concat(buf)
+							buf, clen = {}, 0
+						end
 					end
-					if rest ~= "" then
-						pieces[#pieces + 1] = rest
+					for ch in word:gmatch("[^\128-\191][\128-\191]*") do
+						if clen >= max_cols then
+							flush()
+						end
+						buf[#buf + 1] = ch
+						clen = clen + 1
 					end
+					flush()
 				end
 				for _, piece in ipairs(pieces) do
-					local plen = piece:len()
+					local plen = util.utf8_len(piece)
 					local sep = cols > 0 and 1 or 0
 					if cols > 0 and cols + sep + plen > max_cols then
 						rows[#rows + 1] = row_words
@@ -148,8 +157,8 @@ function M.wrap_words(text, max_cols)
 	for r, row_words in ipairs(rows) do
 		local col = 0
 		for _, piece in ipairs(row_words) do
-			words[#words + 1] = { text = piece, row = r, col = col, len = piece:len() }
-			col = col + piece:len() + 1
+			words[#words + 1] = { text = piece, row = r, col = col, len = util.utf8_len(piece) }
+			col = col + util.utf8_len(piece) + 1
 		end
 		rows[r] = { words = row_words, cols = col > 0 and col - 1 or 0 }
 	end
@@ -236,7 +245,7 @@ function M.build_native_layout(text, w, h, style, meas)
 				return mw
 			end
 		end
-		return word:len() * fs * 0.53
+		return util.utf8_len(word) * fs * 0.53
 	end
 	local space_w = nil
 	if meas and meas.width then
