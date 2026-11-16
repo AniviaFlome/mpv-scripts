@@ -404,7 +404,10 @@ function M.hit_test(layout, mx, my)
 end
 
 function M.clean_word(word)
+	-- ascii punctuation/space plus common unicode quotes/dashes/ellipsis
 	local w = word:gsub("^[%p%s]+", ""):gsub("[%p%s]+$", "")
+	w = w:gsub("^[“”‘’«»‹›„‟′″‛❝❞«»…–—]+", ""):gsub("[“”‘’«»‹›„‟′″‛❝❞«»…–—]+$", "")
+	w = util.trim(w)
 	if w == "" or w:match("^[%d%p%s]+$") then
 		return nil
 	end

@@ -1124,6 +1124,9 @@ local function on_sub_change_inner(_name, text)
 	hover.sub = nil
 	hover.layout = nil
 	hover.idx = nil
+	-- invalidate inflight hover lookups so a slow response cannot
+	-- populate the popup for the previous subtitle
+	hover.seq = hover.seq + 1
 	if not search.is_pinned() then
 		render.clear_popup()
 	end

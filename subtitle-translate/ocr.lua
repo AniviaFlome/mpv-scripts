@@ -48,12 +48,21 @@ end
 local bin_cache = {}
 
 local function bin_available(bin)
+	if type(bin) ~= "string" then
+		return false
+	end
+	bin = util.trim(bin)
+	-- allow bare names and absolute/relative paths, reject shell metachars
+	if bin == "" or not bin:match("^[A-Za-z0-9_][A-Za-z0-9_./-]*$") or bin:find("%.%.", 1, true) then
+		return false
+	end
 	if bin_cache[bin] ~= nil then
 		return bin_cache[bin]
 	end
 	local res = mp.command_native({
 		name = "subprocess",
-		args = { "sh", "-c", "command -v " .. bin },
+		-- bin passed as $1, never interpolated into shell source
+		args = { "sh", "-c", 'command -v "$1"', "sh", bin },
 		capture_stdout = true,
 		playback_only = false,
 	})
@@ -126,24 +135,55 @@ local TESS_LANGS = {
 }
 
 local function ocr_lang_tesseract()
+	local raw
 	if opts.ocr_lang and util.trim(opts.ocr_lang) ~= "" then
-		return util.trim(opts.ocr_lang)
+		raw = util.trim(opts.ocr_lang)
+	else
+		local from = util.trim(opts.lang_from or "en")
+		if not TESS_LANGS[from] then
+			log("ocr: no tesseract mapping for '" .. from .. "', passing through — set ocr_lang if tesseract rejects it")
+		end
+		raw = TESS_LANGS[from] or from
 	end
-	local from = util.trim(opts.lang_from or "en")
-	if not TESS_LANGS[from] then
-		log("ocr: no tesseract mapping for '" .. from .. "', passing through — set ocr_lang if tesseract rejects it")
+	-- tesseract -l is an argv value (no shell), but reject option-like / path values
+	if type(raw) == "string" and raw:match("^[A-Za-z][A-Za-z0-9_+%-]*$") and #raw <= 64 then
+		return raw
 	end
-	return TESS_LANGS[from] or from
+	log("ocr: rejecting unsafe tesseract lang, using 'eng'")
+	return "eng"
+end
+
+local function tmp_dir()
+	local dir = os.getenv("XDG_RUNTIME_DIR")
+	if type(dir) ~= "string" or dir == "" or not dir:match("^/") then
+		dir = os.getenv("TMPDIR")
+	end
+	if type(dir) ~= "string" or dir == "" or not dir:match("^/") then
+		dir = "/tmp"
+	end
+	dir = dir:gsub("/+$", "")
+	if dir == "" or dir == "/" then
+		dir = "/tmp"
+	end
+	return dir
 end
 
 local function tmp_path(suffix)
 	st.tmp_seq = st.tmp_seq + 1
-	local dir = os.getenv("TMPDIR")
-	if type(dir) ~= "string" or dir == "" then
-		dir = "/tmp"
+	if type(suffix) ~= "string" or not suffix:match("^%.[%w]+$") and suffix ~= "-full.png" and suffix ~= "-crop.png" then
+		suffix = ".tmp"
 	end
-	dir = dir:gsub("/+$", "")
-	return string.format("%s/mpv-ocr-%d-%d%s", dir, math.floor(mp.get_time() * 1000) % 1000000, st.tmp_seq, suffix)
+	local dir = tmp_dir()
+	-- time + seq + random avoids predictable collisions and symlink races
+	local rand = math.random(0, 0xFFFFFF)
+	return string.format(
+		"%s/mpv-ocr-%d-%d-%06x%s",
+		dir,
+		math.floor(mp.get_time() * 1000) % 1000000,
+		st.tmp_seq,
+		rand,
+		suffix
+	)
 end
 
 local function find_ffmpeg()
@@ -228,7 +268,16 @@ local function preprocess(full_path, cb)
 end
 
 local function cleanup(path)
-	if path and path:match("^/tmp/mpv%-ocr%-") or (path and path:match("mpv%-ocr%-")) then
+	if type(path) ~= "string" then
+		return
+	end
+	-- only delete files we created: exact tmp dir prefix + basename pattern
+	local dir = tmp_dir()
+	if path:sub(1, #dir + 1) ~= dir .. "/" then
+		return
+	end
+	local base = path:sub(#dir + 2)
+	if base:match("^mpv%-ocr%-%d+%-%d+%-%x+%.?[%w%.%-]*$") then
 		os.remove(path)
 	end
 end
@@ -308,7 +357,9 @@ function M.normalize_text(raw)
 	end
 	local min_chars = tonumber(opts.ocr_min_chars) or 2
 	local max_chars = tonumber(opts.ocr_max_chars) or 200
-	if #text < min_chars or #text > max_chars then
+	-- codepoint length: byte #text overcounts CJK/Turkish by 2-3x
+	local clen = util.utf8_len(text)
+	if clen < min_chars or clen > max_chars then
 		return nil
 	end
 	if text:match("^[%d%p%s]+$") then
@@ -457,9 +508,21 @@ local BAIDU_LANGS = {
 	tr = "ENG",
 }
 
+local function sanitize_engine_lang(lang, fallback)
+	if type(lang) ~= "string" then
+		return fallback or "en"
+	end
+	lang = util.trim(lang)
+	if lang:match("^[A-Za-z][A-Za-z0-9_%-]*$") and #lang <= 32 then
+		return lang
+	end
+	log("ocr: rejecting unsafe engine lang '" .. tostring(lang) .. "', using '" .. tostring(fallback or "en") .. "'")
+	return fallback or "en"
+end
+
 local function ocr_lang_for(map, label)
 	if opts.ocr_lang and util.trim(opts.ocr_lang) ~= "" then
-		return util.trim(opts.ocr_lang)
+		return sanitize_engine_lang(util.trim(opts.ocr_lang), "en")
 	end
 	local from = util.trim(opts.lang_from or "en")
 	if map[from] then
@@ -472,7 +535,7 @@ local function ocr_lang_for(map, label)
 			.. from
 			.. "', passing it through — set ocr_lang if the engine rejects it"
 	)
-	return from
+	return sanitize_engine_lang(from, "en")
 end
 
 -- engine language for a backend; nil means auto

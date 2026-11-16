@@ -67,30 +67,33 @@ local function refresh_bindings()
     for _, bind in ipairs(bindings) do
         if bind.cmd and not bind.cmd:find("ignore") then
             local key = bind.key
-            local comment = bind.comment or bind.cmd
-            local cat = detect_category(bind.cmd, comment)
+            if type(key) == "string" and key ~= "" then
+                local comment = bind.comment or bind.cmd
+                local cat = detect_category(bind.cmd, comment)
 
-            -- strip OSD prefixes
-            comment = comment
-                :gsub("^no%-osd ", "")
-                :gsub("^nonscalable ", "")
-                :gsub("^osd%-[%w%-]+ ", "")
-                :gsub("^repeatable ", "")
-                :gsub("^script[%-_]binding ", "")
-                :gsub("^script[%-_]message[%-to]* ", "")
+                -- strip OSD prefixes
+                comment = comment
+                    :gsub("^no%-osd ", "")
+                    :gsub("^nonscalable ", "")
+                    :gsub("^osd%-[%w%-]+ ", "")
+                    :gsub("^repeatable ", "")
+                    :gsub("^script[%-_]binding ", "")
+                    :gsub("^script[%-_]message%-to ", "")
+                    :gsub("^script[%-_]message ", "")
 
-            if not grouped[cat] then
-                grouped[cat] = {}
-                max_key_lens[cat] = 0
-                table.insert(sorted_cats, cat)
+                if not grouped[cat] then
+                    grouped[cat] = {}
+                    max_key_lens[cat] = 0
+                    table.insert(sorted_cats, cat)
+                end
+
+                local key_len = #key
+                if key_len > max_key_lens[cat] then
+                    max_key_lens[cat] = key_len
+                end
+
+                table.insert(grouped[cat], { key = key, cmd = bind.cmd, comment = comment })
             end
-
-            local key_len = #key
-            if key_len > max_key_lens[cat] then
-                max_key_lens[cat] = key_len
-            end
-
-            table.insert(grouped[cat], { key = key, cmd = bind.cmd, comment = comment })
         end
     end
 
@@ -108,7 +111,7 @@ local function refresh_bindings()
     end)
 
     for _, cat in ipairs(sorted_cats) do
-        table.sort(grouped[cat], function(a, b) return a.key < b.key end)
+        table.sort(grouped[cat], function(a, b) return tostring(a.key) < tostring(b.key) end)
     end
 end
 
@@ -121,10 +124,12 @@ local function get_visible_items()
 
         for _, cat in ipairs(sorted_cats) do
             for _, item in ipairs(grouped[cat] or {}) do
-                if item.key:lower():find(query, 1, true) or item.comment:lower():find(query, 1, true) then
+                local k = type(item.key) == "string" and item.key or ""
+                local c = type(item.comment) == "string" and item.comment or ""
+                if k:lower():find(query, 1, true) or c:lower():find(query, 1, true) then
                     table.insert(results, { key = item.key, comment = item.comment, category = cat })
-                    if #item.key > search_max_key_len then
-                        search_max_key_len = #item.key
+                    if #k > search_max_key_len then
+                        search_max_key_len = #k
                     end
                 end
             end
@@ -151,12 +156,14 @@ local function draw_menu()
     local success, err = xpcall(function()
         local ass = {}
 
+        local safe_font = type(opts.font) == "string" and opts.font:gsub("[{}\\]", "") or "monospace"
+        if safe_font == "" then safe_font = "monospace" end
         local style = string.format(
             "{\\an7\\pos(10,10)\\bord1\\shad1\\xshad0\\yshad1"
             .. "\\1a&H00&\\3a&H00&\\4a&H99&"
             .. "\\1c&Heeeeee&\\3c&H111111&\\4c&H000000&"
             .. "\\fn%s\\fs%d\\fsp0\\q2}",
-            opts.font, opts.font_size
+            safe_font, opts.font_size
         )
 
         table.insert(ass, style)
@@ -172,7 +179,14 @@ local function draw_menu()
         table.insert(ass, "{\\b1}" .. header .. "{\\b0}\\N")
         table.insert(ass, "\\N")
 
+        -- scale visible rows to OSD height instead of fixed 38
         local max_lines = 38
+        do
+            local _, oh = mp.get_osd_size()
+            if oh and oh > 0 and opts.font_size and opts.font_size > 0 then
+                max_lines = math.max(10, math.min(60, math.floor((oh - 120) / (opts.font_size * 1.4))))
+            end
+        end
         local total = #items
         local start = current_scroll_idx
         local lines_rendered = 0
@@ -272,31 +286,41 @@ end
 local function handle_search_input(event)
     if not event or not event.event then return end
 
-    if event.event == "press" then
+    if event.event == "press" or event.event == "down" then
         local key = event.key_name
+        -- prefer printable text so Shift/capitals survive; fall back to key name
+        local text = event.key_text
+        if type(text) ~= "string" or text == "" then
+            text = nil
+        end
 
         if key == "ESC" or key == "ENTER" or key == "KP_ENTER" then
-            -- ESC exits, ENTER keeps results
+            -- ESC exits, ENTER locks results (keep filter, drop text capture)
             if key == "ESC" then
                 exit_search()
-            else
-                mp.set_osd_ass(0, 0, "")
             end
             mp.remove_key_binding("cheatsheet-search-input")
             return
         elseif key == "BS" or key == "DEL" then
             if #search_query > 0 then
-                search_query = search_query:sub(1, -2)
+                -- utf-8 aware delete: step back over continuation bytes
+                local pos = #search_query
+                while pos > 1 and search_query:byte(pos) >= 0x80 and search_query:byte(pos) < 0xC0 do
+                    pos = pos - 1
+                end
+                search_query = search_query:sub(1, pos - 1)
             end
             if #search_query == 0 then
                 exit_search()
                 mp.remove_key_binding("cheatsheet-search-input")
                 return
             end
-        elseif #key == 1 then
-            search_query = search_query .. key
+        elseif text and #text >= 1 then
+            search_query = search_query .. text
         elseif key == "SPACE" then
             search_query = search_query .. " "
+        elseif type(key) == "string" and #key == 1 then
+            search_query = search_query .. key
         else
             return
         end
@@ -316,6 +340,7 @@ local function start_search()
 end
 
 local toggle_menu -- forward declaration
+local key_bindings -- local (was global): avoids polluting _G across twin loads
 
 local function toggle()
     active = not active

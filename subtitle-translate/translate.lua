@@ -64,12 +64,12 @@ local function display_items()
 	if actions.translate_history then
 		hist = actions.translate_history() or {}
 	end
-	local q = util.trim(query or ""):lower()
+	local q = util.fold(util.trim(query or ""))
 	if query ~= "" then
 		add(util.trim(query))
 	end
 	for _, w in ipairs(hist) do
-		if q == "" or w:lower():sub(1, #q) == q then
+		if q == "" or util.fold(w):sub(1, #q) == q then
 			add(w)
 		end
 	end

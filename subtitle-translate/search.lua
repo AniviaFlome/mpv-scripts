@@ -82,10 +82,7 @@ local function rebuild_local()
 	local_items = out
 end
 
-local function fold(s)
-	s = s:gsub("İ", "i"):gsub("I", "ı"):gsub("Ç", "ç"):gsub("Ğ", "ğ"):gsub("Ö", "ö"):gsub("Ş", "ş"):gsub("Ü", "ü")
-	return s:lower()
-end
+local fold = util.fold
 
 local function display_items()
 	local seen = {}

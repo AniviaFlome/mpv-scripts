@@ -60,7 +60,10 @@ local function parse_ass_content(content)
 end
 
 local function parse_srt_content(content)
-	content = content:gsub("^﻿", "")
+	-- strip UTF-8 BOM (EF BB BF) if present
+	if content:sub(1, 3) == "\239\187\191" then
+		content = content:sub(4)
+	end
 	local entries = {}
 	local pending_start, buf = nil, {}
 	local function flush()

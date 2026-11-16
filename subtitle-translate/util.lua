@@ -278,6 +278,16 @@ function M.expand_path(path)
 	return path
 end
 
+-- locale-independent case fold for Turkish + general search.
+-- shared by search box and translate history so both behave the same.
+function M.fold(s)
+	if type(s) ~= "string" then
+		return ""
+	end
+	s = s:gsub("İ", "i"):gsub("I", "ı"):gsub("Ç", "ç"):gsub("Ğ", "ğ"):gsub("Ö", "ö"):gsub("Ş", "ş"):gsub("Ü", "ü")
+	return s:lower()
+end
+
 -- Reads a file holding just one secret value (e.g. a sops-nix secret).
 -- Returns trimmed value, or nil + reason ("missing", "unreadable", "empty").
 function M.read_secret_file(path)

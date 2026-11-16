@@ -153,9 +153,25 @@ local function load()
 		log("disk cache: no existing file, starting cold")
 		return
 	end
+	-- cap file size: refuse >5MB to avoid OOM on corrupt/huge cache
+	local ok_seek, size = pcall(function()
+		return f:seek("end")
+	end)
+	if ok_seek and type(size) == "number" and size > 5 * 1024 * 1024 then
+		f:close()
+		log("disk cache: file too large (" .. size .. " bytes), starting cold")
+		return
+	end
+	pcall(function()
+		f:seek("set", 0)
+	end)
 	local content = f:read("*a")
 	f:close()
 	if type(content) ~= "string" or content == "" then
+		return
+	end
+	if #content > 5 * 1024 * 1024 then
+		log("disk cache: content too large, starting cold")
 		return
 	end
 	local ok, data = pcall(utils.parse_json, content)
@@ -224,6 +240,13 @@ end
 
 -- persistent=true: sentence entries go to disk
 function M.store(key, value, persistent)
+	if type(key) ~= "string" or key == "" or #key > 4096 then
+		return
+	end
+	-- reject huge values (e.g. pathological OCR blobs) to bound memory/disk
+	if type(value) == "string" and #value > 65536 then
+		return
+	end
 	if cache[key] == nil then
 		cache_count = cache_count + 1
 	end

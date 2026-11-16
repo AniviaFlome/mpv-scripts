@@ -24,6 +24,12 @@ local function http_request(def, cb)
 	local seq = req_seq
 	local gen = req_gen
 	local tm = tonumber(def.timeout) or 10
+	local url = def.url
+	-- reject option-injection / non-http URLs from user-controlled instances
+	if type(url) ~= "string" or not url:match("^https?://") then
+		cb(nil, "refusing unsafe URL")
+		return
+	end
 	local args = { "curl", "-sS", "-L", "--compressed", "--max-time", tostring(tm), "-A", def.ua or NEUTRAL_UA }
 	if def.headers then
 		for _, header in ipairs(def.headers) do
@@ -35,7 +41,8 @@ local function http_request(def, cb)
 		args[#args + 1] = "--data-raw"
 		args[#args + 1] = def.body
 	end
-	args[#args + 1] = def.url
+	args[#args + 1] = "--"
+	args[#args + 1] = url
 	if opts.verbose then
 		util.log("request [" .. seq .. "] " .. (def.method_label or def.url))
 	end
@@ -190,10 +197,14 @@ providers.lingva = {
 
 local function parse_mymemory(body)
 	local data = utils.parse_json(body)
-	if not data then
+	if type(data) ~= "table" then
 		return nil, "invalid response from mymemory"
 	end
-	local text = data.responseData and data.responseData.translatedText
+	local rd = data.responseData
+	if type(rd) ~= "table" then
+		return nil, "mymemory returned no translation"
+	end
+	local text = rd.translatedText
 	if type(text) ~= "string" or text == "" then
 		return nil, "mymemory returned no translation"
 	end
@@ -223,7 +234,7 @@ providers.mymemory = {
 		if opts.mymemory_email ~= "" then
 			url = url .. "&de=" .. util.url_encode(opts.mymemory_email)
 		end
-		http_request({ url = url }, function(body, err)
+		http_request({ url = url, method_label = "GET mymemory" }, function(body, err)
 			if not body then
 				cb(nil, err)
 				return
@@ -297,6 +308,21 @@ local function json_quote(s)
 	return util.json_quote(s)
 end
 
+-- BCP-47-ish allowlist: prevents JSON/header injection via lang_* options
+local function sanitize_lang(code, fallback)
+	if type(code) ~= "string" then
+		return fallback
+	end
+	code = util.trim(code)
+	if code:match("^[A-Za-z][A-Za-z%-]*$") and #code >= 2 and #code <= 12 then
+		return code
+	end
+	if code == "auto" then
+		return code
+	end
+	return fallback
+end
+
 providers.deepl = {
 	sentence = function(text, cb)
 		if opts.deepl_api_key == "" then
@@ -305,9 +331,11 @@ providers.deepl = {
 		end
 		-- free keys end with ":fx"
 		local host = opts.deepl_api_key:sub(-3) == ":fx" and "https://api-free.deepl.com" or "https://api.deepl.com"
-		local body = '{"text":[' .. json_quote(text) .. '],"target_lang":"' .. opts.lang_to:upper() .. '"'
-		if opts.lang_from ~= "" and opts.lang_from ~= "auto" then
-			body = body .. ',"source_lang":"' .. opts.lang_from:upper() .. '"'
+		local target = sanitize_lang(opts.lang_to, "en"):upper()
+		local source = sanitize_lang(opts.lang_from, "auto")
+		local body = '{"text":[' .. json_quote(text) .. '],"target_lang":' .. json_quote(target)
+		if source ~= "" and source ~= "auto" then
+			body = body .. ',"source_lang":' .. json_quote(source:upper())
 		end
 		body = body .. "}"
 		http_request({
@@ -360,12 +388,14 @@ providers.yandex = {
 			cb(nil, "yandex needs a service-account API key — set yandex_api_key (and yandex_folder_id)")
 			return
 		end
-		local body = '{"texts":[' .. json_quote(text) .. '],"targetLanguageCode":' .. json_quote(opts.lang_to)
+		local target = sanitize_lang(opts.lang_to, "en")
+		local source = sanitize_lang(opts.lang_from, "auto")
+		local body = '{"texts":[' .. json_quote(text) .. '],"targetLanguageCode":' .. json_quote(target)
 		if opts.yandex_folder_id ~= "" then
 			body = body .. ',"folderId":' .. json_quote(opts.yandex_folder_id)
 		end
-		if opts.lang_from ~= "" and opts.lang_from ~= "auto" then
-			body = body .. ',"sourceLanguageCode":' .. json_quote(opts.lang_from)
+		if source ~= "" and source ~= "auto" then
+			body = body .. ',"sourceLanguageCode":' .. json_quote(source)
 		end
 		body = body .. "}"
 		http_request({
@@ -434,16 +464,19 @@ end
 providers.duckduckgo = {
 	sentence = function(text, cb)
 		local function attempt(vqd, retried)
+			local from = sanitize_lang(opts.lang_from, "auto")
+			local to = sanitize_lang(opts.lang_to, "en")
 			local url = "https://duckduckgo.com/translation.js?vqd=" .. util.url_encode(vqd) .. "&query=translate"
-			if opts.lang_from ~= "" and opts.lang_from ~= "auto" then
-				url = url .. "&from=" .. util.url_encode(opts.lang_from)
+			if from ~= "" and from ~= "auto" then
+				url = url .. "&from=" .. util.url_encode(from)
 			end
-			url = url .. "&to=" .. util.url_encode(opts.lang_to)
+			url = url .. "&to=" .. util.url_encode(to)
 			http_request({
 				url = url,
 				method_label = "POST duckduckgo",
 				ua = BROWSER_UA,
-				body = text,
+				headers = { "Content-Type: application/x-www-form-urlencoded" },
+				body = "q=" .. util.url_encode(text),
 			}, function(resp, err)
 				if not resp then
 					cb(nil, err)
@@ -673,10 +706,6 @@ end
 local function cambridge_suggest(prefix, cb)
 	local primary = (opts.lang_from == "tr") and "turkish-english" or "english-turkish"
 	cambridge_fetch_dataset(primary, prefix, function(first)
-		if primary == "english" then
-			cb(first)
-			return
-		end
 		cambridge_fetch_dataset("english", prefix, function(second)
 			if not first or #first == 0 then
 				cb(second)
