@@ -39,13 +39,25 @@ local function parse_timestamp(s)
 		h = 0
 	end
 	local sec, frac = rest:match("^(%d+)[.,]?(%d*)$")
+	if not sec then
+		return nil
+	end
+	frac = frac or ""
 	return (tonumber(h) or 0) * 3600
 		+ (tonumber(m) or 0) * 60
 		+ (tonumber(sec) or 0)
 		+ (tonumber(frac) or 0) / (10 ^ #frac)
 end
 
+local function strip_bom(content)
+	if type(content) == "string" and content:sub(1, 3) == "\239\187\191" then
+		return content:sub(4)
+	end
+	return content
+end
+
 local function parse_ass_content(content)
+	content = strip_bom(content)
 	local entries = {}
 	for line in content:gmatch("[^\r\n]+") do
 		local start_s, tail = line:match("^Dialogue:%s*[^,]*,(%d+:%d%d:[%d.,]+),(.*)$")
@@ -60,10 +72,7 @@ local function parse_ass_content(content)
 end
 
 local function parse_srt_content(content)
-	-- strip UTF-8 BOM (EF BB BF) if present
-	if content:sub(1, 3) == "\239\187\191" then
-		content = content:sub(4)
-	end
+	content = strip_bom(content)
 	local entries = {}
 	local pending_start, buf = nil, {}
 	local function flush()
@@ -110,6 +119,7 @@ function M.finalize_entries(entries)
 end
 
 function M.parse_ass_style(content)
+	content = strip_bom(content)
 	local playres_y, playres_x
 	local section = nil
 	local format_fields = nil
@@ -202,8 +212,8 @@ function M.parse_ass_style(content)
 			margin_v = 10,
 		}
 	end
-	s.playres_y = playres_y or 288
-	s.playres_x = playres_x
+	s.playres_y = (type(playres_y) == "number" and playres_y > 0) and playres_y or 288
+	s.playres_x = (type(playres_x) == "number" and playres_x > 0) and playres_x or nil
 	s.source = "ass"
 	local function ass_alpha_color(v, def_color, def_alpha)
 		local hex = type(v) == "string" and v:match("^&H([%x]+)$")
@@ -362,6 +372,13 @@ local function prefetch_step()
 		return
 	end
 	local now = mp.get_property_number("playback-time") or mp.get_property_number("time-pos") or 0
+	-- rewind cursor if the user sought backward
+	if tl.cur > #tl.entries + 1 then
+		tl.cur = #tl.entries + 1
+	end
+	while tl.cur > 1 and tl.entries[tl.cur - 1].start > now do
+		tl.cur = tl.cur - 1
+	end
 	while tl.cur <= #tl.entries and tl.entries[tl.cur].start <= now do
 		tl.cur = tl.cur + 1
 	end
@@ -378,6 +395,7 @@ local function prefetch_step()
 			order[#order + 1] = i
 		end
 	end
+	local gen = tl.gen
 	for _, i in ipairs(order) do
 		local entry = tl.entries[i]
 		if not cache.has_cached("sentence", entry.text) and not tl.inflight[entry.text] then
@@ -387,8 +405,11 @@ local function prefetch_step()
 				util.log("prefetch: translating line " .. i .. "/" .. #tl.entries)
 			end
 			providers.lookup("sentence", entry.text, function(_, err)
+				if gen ~= tl.gen then
+					return
+				end
 				tl.inflight[entry.text] = nil
-				tl.active = tl.active - 1
+				tl.active = math.max(0, tl.active - 1)
 				if err and err ~= "cancelled" then
 					if not M.report_quota(err) and opts.verbose then
 						util.log("prefetch failed: " .. err)
@@ -434,11 +455,28 @@ local function load_timeline()
 			tl.loading = false
 			return
 		end
+		local ok_seek, fsize = pcall(function()
+			return f:seek("end")
+		end)
+		if ok_seek and type(fsize) == "number" and fsize > 20 * 1024 * 1024 then
+			f:close()
+			tl.loading = false
+			return
+		end
+		pcall(function()
+			f:seek("set", 0)
+		end)
 		local content = f:read("*a")
 		f:close()
+		if type(content) ~= "string" or #content > 20 * 1024 * 1024 then
+			tl.loading = false
+			return
+		end
 		local ext = (path:match("%.([%w]+)$") or ""):lower()
 		tl.raw_content = content
 		tl.raw_ext = ext
+		tl.style = nil
+		tl.style_gen = nil
 		tl.entries = M.finalize_entries(M.parse_subtitle_content(content, ext))
 		tl.loaded_sig = sig
 		tl.loading = false
@@ -498,6 +536,8 @@ local function load_timeline()
 		end
 		tl.raw_content = result.stdout
 		tl.raw_ext = "ass"
+		tl.style = nil
+		tl.style_gen = nil
 		tl.entries = M.finalize_entries(M.parse_subtitle_content(result.stdout, "ass"))
 		tl.loaded_sig = sig
 		if opts.verbose then
@@ -522,6 +562,19 @@ end
 
 function M.schedule_reload(delay)
 	schedule_timeline_reload(delay)
+end
+
+function M.kick_prefetch()
+	if not opts or not opts.prefetch then
+		return
+	end
+	if #tl.entries == 0 then
+		schedule_timeline_reload(0.1)
+		return
+	end
+	for _ = 1, (opts.prefetch_concurrency or 2) do
+		prefetch_step()
+	end
 end
 
 function M.get_native_style()

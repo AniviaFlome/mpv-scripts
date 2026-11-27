@@ -41,14 +41,21 @@ local function mark_sub(which)
 	end
 end
 
-mp.add_key_binding(opts.key_mark_first, "mark_first_sub", function()
+local function bind_key(key, name, fn)
+	if type(key) ~= "string" or key == "" then
+		return
+	end
+	mp.add_key_binding(key, name, fn)
+end
+
+bind_key(opts.key_mark_first, "mark_first_sub", function()
 	mark_sub(1)
 end)
-mp.add_key_binding(opts.key_mark_second, "mark_second_sub", function()
+bind_key(opts.key_mark_second, "mark_second_sub", function()
 	mark_sub(2)
 end)
 
-mp.add_key_binding(opts.key_calculate, "calculate_difference", function()
+bind_key(opts.key_calculate, "calculate_difference", function()
 	if not first_ts or not second_ts then
 		notify(string.format("Mark both subtitles first with %s and %s.", opts.key_mark_first, opts.key_mark_second))
 		return

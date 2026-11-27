@@ -8,7 +8,7 @@ local opts = nil
 local actions = {}
 local input = nil
 
-local PROVIDERS = { "mymemory", "google", "duckduckgo", "lingva", "libretranslate", "deepl", "yandex" }
+local PROVIDERS = { "mymemory", "google", "duckduckgo", "lingva", "libretranslate", "deepl", "yandex", "ollama" }
 local WORD_PROVIDERS = { "tureng", "cambridge", "wiktionary", "reverso" }
 local LANGS_FROM = { "en", "tr", "de", "fr", "es", "it", "ru", "ja", "zh", "ar", "auto" }
 local LANGS_TO = { "en", "tr", "de", "fr", "es", "it", "ru", "ja", "zh", "ar" }
@@ -85,7 +85,11 @@ local function open_lang(prompt, key, presets)
 				submit = function(text)
 					text = util.trim(text or "")
 					if text ~= "" then
-						apply(key, text, "retranslate")
+						if text:match("^[A-Za-z][A-Za-z0-9_%-]*$") and #text <= 16 then
+							apply(key, text, "retranslate")
+						else
+							notify("invalid language code: " .. text)
+						end
 					end
 					M.open()
 				end,
@@ -94,6 +98,51 @@ local function open_lang(prompt, key, presets)
 			apply(key, pick, "retranslate")
 			M.open()
 		end
+	end)
+end
+
+local function open_ollama_model_input()
+	input.get({
+		prompt = "Ollama model:",
+		default_text = tostring(opts.ollama_model or ""),
+		keep_open = true,
+		submit = function(text)
+			text = util.trim(text or "")
+			if text ~= "" then
+				if not util.has_control_chars(text) and #text <= 128 then
+					apply("ollama_model", text, "retranslate")
+				else
+					notify("invalid ollama model name")
+				end
+			end
+			M.open()
+		end,
+	})
+end
+
+local function open_ollama_model()
+	if type(actions.list_ollama_models) ~= "function" then
+		open_ollama_model_input()
+		return
+	end
+	actions.list_ollama_models(function(models)
+		if type(models) ~= "table" or #models == 0 then
+			open_ollama_model_input()
+			return
+		end
+		local choices = {}
+		for _, name in ipairs(models) do
+			choices[#choices + 1] = name
+		end
+		choices[#choices + 1] = CUSTOM_ITEM
+		open_choice("Ollama model:", choices, tostring(opts.ollama_model or ""), function(pick)
+			if pick == CUSTOM_ITEM then
+				open_ollama_model_input()
+			else
+				apply("ollama_model", pick, "retranslate")
+				M.open()
+			end
+		end)
 	end)
 end
 
@@ -123,9 +172,9 @@ local function open_section(id)
 			M.open()
 		end)
 	elseif id == 7 then
-		toggle_bool("prefetch", nil)
+		toggle_bool("prefetch", "kick_prefetch")
 	elseif id == 8 then
-		toggle_bool("prefetch_all", nil)
+		toggle_bool("prefetch_all", "kick_prefetch")
 	elseif id == 9 then
 		open_choice("OCR backend:", OCR_BACKENDS, tostring(opts.ocr_backend), function(pick)
 			apply("ocr_backend", pick, nil)
@@ -133,6 +182,13 @@ local function open_section(id)
 		end)
 	elseif id == 10 then
 		toggle_bool("ocr_enabled", nil)
+	elseif id == 11 then
+		if actions.toggle_ocr_mode then
+			actions.toggle_ocr_mode()
+		end
+		M.open()
+	elseif id == 12 then
+		open_ollama_model()
 	else
 		M.open()
 	end
@@ -143,6 +199,11 @@ local function ocr_status()
 		return "off"
 	end
 	return tostring(opts.ocr_backend)
+end
+
+local function ollama_model_status()
+	local m = type(opts.ollama_model) == "string" and util.trim(opts.ollama_model) or ""
+	return m ~= "" and m or "(not set)"
 end
 
 local function root_items()
@@ -157,6 +218,8 @@ local function root_items()
 		"Prefetch whole file: " .. bool_label(opts.prefetch_all),
 		"OCR backend: " .. ocr_status(),
 		"OCR enabled: " .. bool_label(opts.ocr_enabled),
+		"Auto-OCR mode: " .. bool_label(actions.is_ocr_mode and actions.is_ocr_mode() or false),
+		"Ollama model: " .. ollama_model_status(),
 	}
 end
 
@@ -190,7 +253,6 @@ function M.init(o, a)
 	else
 		input = nil
 	end
-	mp.register_script_message("open-settings", M.open)
 end
 
 return M

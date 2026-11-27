@@ -21,7 +21,7 @@ local TEXT_BIND_DELAY = 0.25
 local OPEN_DEBOUNCE = 0.3
 local SUPPRESS_WINDOW = 0.6
 local bind_timer = nil
-local last_open_at = 0
+local last_open_at = -1
 local suppress_char = nil
 local suppress_until = 0
 
@@ -107,7 +107,7 @@ local function render()
 	local fx = math.floor(w / 2)
 	local fy = math.floor(h * 0.30)
 	local base = "{\\fn"
-		.. (opts.font or "sans-serif")
+		.. util.ass_sanitize_tag(opts.font, "sans-serif")
 		.. "\\fs"
 		.. fs
 		.. "\\1c"
@@ -161,7 +161,7 @@ local function render()
 		-- the slack serves as bottom padding (see render.lua).
 		local bh = math.ceil(rc.y1 - rc.y0 + pad)
 		local nlines = #lines
-		last_layout = { y0 = rc.y0, lh = (rc.y1 - rc.y0) / nlines, nlines = nlines }
+		last_layout = { x0 = bx, x1 = bx + bw, y0 = rc.y0, lh = (rc.y1 - rc.y0) / nlines, nlines = nlines }
 		local bord = string.format("%.1f", math.max(1, math.floor(fs * 0.06)))
 		local bg = string.format(
 			"{\\an7\\pos(%d,%d)\\bord%s\\shad0\\3c%s\\1c%s\\alpha%s\\p1}m 0 0 l %.0f 0 %.0f %.0f 0 %.0f{\\p0}",
@@ -248,7 +248,7 @@ local function on_move(dir)
 	schedule_preview()
 end
 
-local last_move_at = 0
+local last_move_at = -1
 local MOVE_THROTTLE = 0.09
 
 -- hold-repeat arrives hot; throttle keeps single speed sane
@@ -270,7 +270,13 @@ end
 
 local function on_click()
 	local mouse = mp.get_property_native("mouse-pos")
-	if not mouse or not last_layout then
+	if
+		not mouse
+		or not last_layout
+		or last_layout.lh <= 0
+		or mouse.x < last_layout.x0
+		or mouse.x > last_layout.x1
+	then
 		close_ui()
 		return
 	end
@@ -281,7 +287,7 @@ local function on_click()
 	end
 	local items = display_items()
 	local idx = row + first_visible() - 1
-	if row < 1 or idx > #items then
+	if idx > #items then
 		close_ui()
 		return
 	end
@@ -337,7 +343,7 @@ local function bind_text_input()
 				suppress_char
 				and mp.get_time() < suppress_until
 				and query == ""
-				and ev.key_text:lower() == suppress_char:lower()
+				and util.fold(ev.key_text) == util.fold(suppress_char)
 			then
 				suppress_char = nil
 				return
@@ -442,7 +448,6 @@ function M.init(o, a)
 	opts = o
 	actions = a or {}
 	overlay = mp.create_osd_overlay("ass-events")
-	mp.register_script_message("open-translate", M.open)
 end
 
 return M

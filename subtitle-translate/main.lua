@@ -22,10 +22,11 @@ local opts = {
 	key_translate_box = "Alt+K",
 	key_search_word = "", -- deprecated alias of key_dict_box
 	key_ocr = "Alt+y",
+	key_ocr_auto = "Alt+Y",
 
 	-- translation
-	mode_on_start = "off", -- off / dict / ondemand / always
-	provider = "mymemory", -- mymemory / google / duckduckgo / lingva / libretranslate / deepl
+	mode_on_start = "off", -- off / dict / ondemand / always / ocr
+	provider = "mymemory", -- mymemory / google / duckduckgo / lingva / libretranslate / deepl / yandex / ollama
 	word_provider = "cambridge", -- tureng / cambridge / wiktionary / reverso
 	lang_from = "en",
 	lang_to = "tr",
@@ -75,9 +76,19 @@ local opts = {
 	verbose = false,
 	show_hitboxes = false,
 
-	-- OCR hardsubs: one-shot capture -> recognize -> translate -> panel
+	-- OCR hardsubs & bitmap subs: one-shot or auto-OCR on subtitle change
 	ocr_enabled = true,
-	ocr_backend = "tesseract", -- tesseract / custom / rapidocr / easyocr / paddleocr
+	ocr_backend = "tesseract", -- tesseract / custom / rapidocr / easyocr / paddleocr / baiduocr
+	ocr_daemon = true,
+	ocr_daemon_idle_timeout = 3600,
+	ocr_threads = 4,
+	ocr_model_dir = "",
+	ocr_capture_mode = "auto", -- auto / video / subtitles
+	ocr_auto_method = "analysis", -- analysis / period
+	ocr_auto_interval = 0.3,
+	ocr_stable_sim = 0.80,
+	ocr_diff_sim = 0.93,
+	ocr_text_diff = 2,
 	-- capture and filtering, all backends
 	ocr_ffmpeg_bin = "ffmpeg",
 	ocr_crop_h = 0.25,
@@ -109,6 +120,12 @@ local opts = {
 	mymemory_email = "",
 	yandex_api_key = "",
 	yandex_folder_id = "",
+	ollama_url = "http://127.0.0.1:11434",
+	ollama_model = "",
+	ollama_timeout = 30,
+	ollama_keep_alive = "10m",
+	ollama_prompt = "",
+	ollama_api_key = "",
 
 	-- baidu ocr credentials: cloud account and app keys
 	baiduocr_api_key = "",
@@ -121,6 +138,7 @@ local opts = {
 	mymemory_email_path = "",
 	yandex_api_path = "",
 	yandex_folder_id_path = "",
+	ollama_api_path = "",
 	baiduocr_api_path = "",
 	baiduocr_secret_path = "",
 }
@@ -134,6 +152,7 @@ local SECRET_PATHS = {
 	mymemory_email = "mymemory_email_path",
 	yandex_api_key = "yandex_api_path",
 	yandex_folder_id = "yandex_folder_id_path",
+	ollama_api_key = "ollama_api_path",
 	baiduocr_api_key = "baiduocr_api_path",
 	baiduocr_secret_key = "baiduocr_secret_path",
 }
@@ -165,16 +184,18 @@ render.init(opts)
 timeline.init(opts)
 ocr.init(opts)
 
-local MODES = { "off", "dict", "ondemand", "always" }
+local MODES = { "off", "dict", "ondemand", "always", "ocr" }
 local MODE_LABEL = {
 	off = "translation off",
 	dict = "mode 1: hover a word - wheel scrolls, click opens dictionary",
 	ondemand = "mode 2: hover the subtitle area or press " .. opts.key_show_translation,
 	always = "mode 3: translation always on",
+	ocr = "mode 4: auto OCR on subtitle change",
 }
 
 local state = "off"
 local mode_index = 1
+local prev_non_ocr_mode = "off"
 
 local line_ui = {
 	seq = 0,
@@ -385,7 +406,7 @@ local function ensure_hover_layout()
 	if opts.hover_backend == "mirror" then
 		hover.layout = layout.build_mirror_layout(plain, w, h)
 	elseif opts.hover_backend == "replica" then
-		style = get_replica_style(saved_sub_props)
+		style = get_replica_style()
 		local fs = style.fontsize * (h / 720)
 		local meas = {
 			width = function(t)
@@ -401,7 +422,8 @@ local function ensure_hover_layout()
 		hover.layout = layout.build_native_layout(plain, w, h, style, meas)
 	else
 		style = timeline.get_native_style()
-		local scale = (style.playres_y or 288) > 0 and (h / style.playres_y) or 1
+		local pry = (type(style.playres_y) == "number" and style.playres_y > 0) and style.playres_y or 288
+		local scale = h / pry
 		local fs = style.fontsize * scale
 		local meas = {
 			width = function(t)
@@ -448,16 +470,9 @@ local function ensure_hover_layout()
 	return hover.layout
 end
 
-local function region_contains_mouse(layout, mx, my)
-	if not layout then
-		return false
-	end
-	local pad = (layout.line_h or layout.lh or 24) / 2
-	return mx >= layout.x0 - pad and mx <= layout.x1 + pad and my >= layout.y0 - pad and my <= layout.y1 + pad
-end
-
 local show_word_popup
 local present_lookup
+local render_panel
 local trbox = nil
 local open_search_menu
 local open_search_box
@@ -612,9 +627,14 @@ local function clear_trbox_ui()
 	trbox_seq = trbox_seq + 1
 	preview_seq = preview_seq + 1
 	render.hide_line_translation()
+	line_ui.shown = false
+	line_ui.rendered_key = nil
 	hover.sub = nil
 	hover.layout = nil
 	hover.idx = nil
+	if state == "always" or state == "ondemand" then
+		render_panel()
+	end
 end
 
 local function record_translate(text)
@@ -804,7 +824,17 @@ local function word_click()
 	if not word then
 		return
 	end
-	local url = opts.dict_url_template:gsub("{word}", util.url_encode(word))
+	if type(opts.dict_url_template) ~= "string" then
+		return
+	end
+	local encoded = util.url_encode(word)
+	local url = opts.dict_url_template:gsub("{word}", function()
+		return encoded
+	end)
+	if not url:match("^https?://") or util.has_control_chars(url) then
+		log("refusing unsafe dictionary URL: " .. tostring(url))
+		return
+	end
 	mp.command_native_async({
 		name = "subprocess",
 		args = { "xdg-open", url },
@@ -864,19 +894,28 @@ local function panel_should_show(text)
 			and mouse.y <= rect.y + rect.h + pad
 	end
 	local band_h = math.floor(h * 0.15)
+	local pos = render.get_anchor()
+	if pos.fy == 1 then
+		return mouse.x >= w * 0.15
+			and mouse.x <= w * 0.85
+			and mouse.y >= h - opts.margin_y - band_h
+			and mouse.y <= h - opts.margin_y + 10
+	end
 	return mouse.x >= w * 0.15
 		and mouse.x <= w * 0.85
 		and mouse.y >= opts.margin_y - 10
 		and mouse.y <= opts.margin_y + band_h
 end
 
-local function render_panel()
+render_panel = function()
 	if trbox then
 		return
 	end
 	local text = line_ui.text
 	local show = text ~= nil and panel_should_show(text) and (line_ui.translated ~= nil or line_ui.error ~= nil)
-	local key = show and (text .. "|" .. tostring(line_ui.translated) .. "|" .. tostring(line_ui.error)) or nil
+	local key = show
+			and (tostring(opts.position) .. "|" .. text .. "|" .. tostring(line_ui.translated) .. "|" .. tostring(line_ui.error))
+		or nil
 	if not show then
 		if line_ui.shown then
 			render.hide_line_translation()
@@ -968,11 +1007,13 @@ local function tick_ondemand()
 	render_panel()
 end
 
--- OCR glue: OCR text feeds the sentence pipeline.
--- One-shot only, no auto-poll: engines are slower than realtime.
+-- OCR glue: one-shot (Alt+y) and continuous auto-OCR mode (mode 4 / Alt+Y).
 
--- explicit keypress force-shows the panel even in mode off and dict
+-- explicit keypress or auto-OCR mode shows the panel directly
 local function render_ocr_panel()
+	if trbox then
+		return
+	end
 	if line_ui.translated ~= nil or line_ui.error ~= nil then
 		line_ui.shown = true
 		render.show_line_translation(line_ui.translated, line_ui.error)
@@ -982,6 +1023,14 @@ local function render_ocr_panel()
 end
 
 local ocr_hide_timer = nil
+local ocr_auto_timer = nil
+local ocr_bitmap_timer = nil
+local auto_ocr_state = {
+	last_text = nil,
+	empty_streak = 0,
+	force_next = false,
+	last_err_at = 0,
+}
 
 local function clear_ocr_panel()
 	line_ui.seq = line_ui.seq + 1
@@ -997,12 +1046,16 @@ local function clear_ocr_panel()
 	render.hide_line_translation()
 end
 
--- OCR results never expire on their own: hide after ocr_display_seconds
--- unless replaced. 0 disables.
+-- OCR results never expire on their own in one-shot mode: hide after
+-- ocr_display_seconds unless replaced. 0 disables; auto-OCR mode persists
+-- until the subtitle changes or clears.
 local function schedule_ocr_hide(text)
 	if ocr_hide_timer then
 		ocr_hide_timer:kill()
 		ocr_hide_timer = nil
+	end
+	if state == "ocr" then
+		return
 	end
 	local secs = tonumber(opts.ocr_display_seconds) or 0
 	if secs <= 0 or text == "" then
@@ -1020,14 +1073,16 @@ local function schedule_ocr_hide(text)
 	end)
 end
 
-local function translate_ocr_text(text, backend)
+local function translate_ocr_text(text, backend, persist)
 	text = util.normalize_sub(util.clean_subtitle_text(text or ""))
 	if text == "" then
 		return
 	end
 	if line_ui.text == text and (line_ui.pending or line_ui.translated ~= nil or line_ui.error ~= nil) then
 		render_ocr_panel()
-		schedule_ocr_hide(text)
+		if not persist then
+			schedule_ocr_hide(text)
+		end
 		return
 	end
 	line_ui.text = text
@@ -1039,7 +1094,9 @@ local function translate_ocr_text(text, backend)
 		line_ui.pending = false
 		line_ui.error = paused_error()
 		render_ocr_panel()
-		schedule_ocr_hide(text)
+		if not persist then
+			schedule_ocr_hide(text)
+		end
 		return
 	end
 	line_ui.pending = true
@@ -1058,9 +1115,174 @@ local function translate_ocr_text(text, backend)
 		end
 		apply_line_result(res, err)
 		render_ocr_panel()
-		schedule_ocr_hide(text)
+		if not persist then
+			schedule_ocr_hide(text)
+		end
 	end)
 	render_ocr_panel()
+end
+
+local function ocr_text_is_jitter(prev_text, new_text)
+	if not prev_text or prev_text == "" then
+		return false
+	end
+	if prev_text == new_text then
+		return true
+	end
+	local max_diff = tonumber(opts.ocr_text_diff)
+	if max_diff == nil then
+		max_diff = 2
+	end
+	if max_diff <= 0 then
+		return false
+	end
+	-- Scale threshold for short strings so "No" vs "Go" never collides
+	local min_len = math.min(util.utf8_len(prev_text), util.utf8_len(new_text))
+	local limit = math.min(max_diff, math.floor(min_len / 4))
+	if limit <= 0 then
+		return false
+	end
+	return util.levenshtein(prev_text, new_text) <= limit
+end
+
+local function handle_auto_ocr_result(res, from_bitmap)
+	if state ~= "ocr" then
+		return
+	end
+	if not res or res.status == "busy" or res.status == "skip" or res.status == "unstable" or res.status == "unchanged" then
+		return
+	end
+	if res.status == "error" then
+		local now = mp.get_time() or 0
+		if now - auto_ocr_state.last_err_at >= 5 then
+			auto_ocr_state.last_err_at = now
+			notify("OCR failed: " .. tostring(res.err))
+		elseif opts.verbose then
+			log("auto-ocr error: " .. tostring(res.err))
+		end
+		return
+	end
+	local raw_text = res.text
+	local norm = raw_text and util.normalize_sub(util.clean_subtitle_text(raw_text)) or ""
+	if norm == "" then
+		auto_ocr_state.empty_streak = auto_ocr_state.empty_streak + 1
+		if from_bitmap or auto_ocr_state.empty_streak >= 1 then
+			auto_ocr_state.last_text = nil
+			if line_ui.ocr or line_ui.shown then
+				clear_ocr_panel()
+			end
+		end
+		return
+	end
+	auto_ocr_state.empty_streak = 0
+	if ocr_text_is_jitter(auto_ocr_state.last_text, norm) then
+		return
+	end
+	auto_ocr_state.last_text = norm
+	translate_ocr_text(norm, res.backend, true)
+end
+
+local function run_auto_ocr_step(force, from_bitmap)
+	if state ~= "ocr" or not opts.ocr_enabled then
+		return
+	end
+	if trbox then
+		return
+	end
+	if ocr.is_busy() then
+		return
+	end
+	if timeline.quota_active() then
+		return
+	end
+	local hide_for_capture = false
+	if (from_bitmap or ocr.is_bitmap_sub_track() or opts.ocr_capture_mode == "subtitles")
+		and tostring(opts.position or ""):sub(1, 6) == "bottom"
+		and line_ui.shown
+	then
+		hide_for_capture = true
+		render.hide_line_translation()
+	end
+	ocr.check_and_recognize({ force = force == true }, function(res)
+		if hide_for_capture and state == "ocr" and line_ui.shown and (res.status == "unchanged" or res.status == "unstable") then
+			render_ocr_panel()
+		end
+		handle_auto_ocr_result(res, from_bitmap)
+	end)
+end
+
+local function stop_auto_ocr()
+	if ocr_auto_timer then
+		ocr_auto_timer:kill()
+		ocr_auto_timer = nil
+	end
+	if ocr_bitmap_timer then
+		ocr_bitmap_timer:kill()
+		ocr_bitmap_timer = nil
+	end
+	auto_ocr_state.last_text = nil
+	auto_ocr_state.empty_streak = 0
+	auto_ocr_state.force_next = false
+	ocr.reset_auto()
+end
+
+local function start_auto_ocr()
+	stop_auto_ocr()
+	if not opts.ocr_enabled then
+		notify("OCR disabled (ocr_enabled=no)")
+		return
+	end
+	auto_ocr_state.force_next = true
+	local interval = tonumber(opts.ocr_auto_interval) or 0.3
+	if interval < 0.1 then
+		interval = 0.1
+	end
+	ocr_auto_timer = mp.add_periodic_timer(interval, function()
+		if state ~= "ocr" then
+			return
+		end
+		-- Bitmap subtitle tracks drive OCR directly via sub-start events
+		if ocr.is_bitmap_sub_track() and not auto_ocr_state.force_next then
+			return
+		end
+		local paused = mp.get_property_native("pause")
+		if paused and not auto_ocr_state.force_next then
+			return
+		end
+		local force = auto_ocr_state.force_next
+		auto_ocr_state.force_next = false
+		run_auto_ocr_step(force, ocr.is_bitmap_sub_track())
+	end)
+	-- Run an initial pass right away on mode entry
+	run_auto_ocr_step(true, ocr.is_bitmap_sub_track())
+	auto_ocr_state.force_next = false
+end
+
+local function on_bitmap_sub_start(_name, val)
+	if state ~= "ocr" or not opts.ocr_enabled or not ocr.is_bitmap_sub_track() then
+		return
+	end
+	if ocr_bitmap_timer then
+		ocr_bitmap_timer:kill()
+		ocr_bitmap_timer = nil
+	end
+	if val == nil then
+		ocr.cancel()
+		ocr.reset_auto()
+		auto_ocr_state.last_text = nil
+		auto_ocr_state.empty_streak = 0
+		clear_ocr_panel()
+		return
+	end
+	-- Small debounce so mpv finishes compositing the new bitmap subtitle frame
+	ocr_bitmap_timer = mp.add_timeout(0.05, function()
+		ocr_bitmap_timer = nil
+		if state ~= "ocr" then
+			return
+		end
+		ocr.reset_auto()
+		run_auto_ocr_step(true, true)
+	end)
 end
 
 local function ocr_now()
@@ -1099,7 +1321,7 @@ local function ocr_now()
 		if state == "ondemand" then
 			line_ui.pinned_line = util.normalize_sub(util.clean_subtitle_text(text))
 		end
-		translate_ocr_text(text, info and info.backend)
+		translate_ocr_text(text, info and info.backend, state == "ocr")
 	end)
 end
 
@@ -1158,9 +1380,13 @@ local function on_tick()
 end
 
 local function apply_state(new_state, quiet)
+	if state ~= "ocr" and new_state == "ocr" then
+		prev_non_ocr_mode = state
+	end
 	state = new_state
 	providers.cancel_requests()
 	ocr.cancel()
+	stop_auto_ocr()
 	if ocr_hide_timer then
 		ocr_hide_timer:kill()
 		ocr_hide_timer = nil
@@ -1178,6 +1404,8 @@ local function apply_state(new_state, quiet)
 	hover.layout = nil
 	hover.idx = nil
 	hover.seq = hover.seq + 1
+	search.close()
+	translate.close()
 	search.disarm()
 	translate.disarm()
 	trbox = nil
@@ -1197,9 +1425,15 @@ local function apply_state(new_state, quiet)
 	end
 	if state == "always" or state == "ondemand" then
 		update_line_translation()
+	elseif state == "ocr" then
+		start_auto_ocr()
 	end
 	if not quiet then
-		notify(MODE_LABEL[state])
+		if state == "ocr" then
+			notify(MODE_LABEL.ocr .. " (" .. tostring(opts.ocr_backend) .. ")")
+		else
+			notify(MODE_LABEL[state])
+		end
 	end
 end
 
@@ -1217,6 +1451,14 @@ local function set_mode_from_name(name, quiet)
 		end
 	end
 	return false
+end
+
+local function toggle_ocr_mode()
+	if state == "ocr" then
+		set_mode_from_name(prev_non_ocr_mode or "off")
+	else
+		set_mode_from_name("ocr")
+	end
 end
 
 local function manual_show()
@@ -1248,6 +1490,7 @@ end)
 mp.register_script_message("show-translation", manual_show)
 mp.register_script_message("ocr-now", ocr_now)
 mp.register_script_message("ocr-check", ocr_check)
+mp.register_script_message("toggle-ocr-mode", toggle_ocr_mode)
 
 -- forced: stale twin (HM-bundled copy) binds same keys normally; forced wins
 -- so worktree owns keys; empty opt still unbinds
@@ -1269,23 +1512,44 @@ end
 bind_action(opts.key_cycle_mode, "cycle_mode", cycle_mode)
 bind_action(opts.key_show_translation, "show_translation", manual_show)
 bind_action(opts.key_ocr, "ocr_now", ocr_now)
+bind_action(opts.key_ocr_auto, "toggle_ocr_mode", toggle_ocr_mode)
 
 menu.init(opts, {
 	notify = notify,
 	retranslate = function()
+		local prev_ocr_text = (state == "ocr" and line_ui.ocr) and line_ui.text or nil
 		providers.cancel_requests()
 		line_ui.seq = line_ui.seq + 1
 		line_ui.text = nil
 		line_ui.translated = nil
 		line_ui.error = nil
 		line_ui.pending = false
+		line_ui.rendered_key = nil
+		hover.idx = nil
+		hover.seq = hover.seq + 1
+		render.clear_popup()
 		if state == "always" or state == "ondemand" then
 			update_line_translation()
+		elseif state == "ocr" and prev_ocr_text and prev_ocr_text ~= "" then
+			translate_ocr_text(prev_ocr_text, opts.ocr_backend, true)
 		end
+		timeline.kick_prefetch()
 	end,
 	refresh_panel = function()
-		render_panel()
+		render.reset_panel_rect()
+		line_ui.rendered_key = nil
+		if state == "ocr" and line_ui.ocr then
+			render_ocr_panel()
+		else
+			render_panel()
+		end
 	end,
+	kick_prefetch = timeline.kick_prefetch,
+	is_ocr_mode = function()
+		return state == "ocr"
+	end,
+	toggle_ocr_mode = toggle_ocr_mode,
+	list_ollama_models = providers.list_ollama_models,
 	rebuild_hover = function()
 		hover.sub = nil
 		hover.layout = nil
@@ -1379,6 +1643,7 @@ end
 
 open_search_menu = function()
 	search.close()
+	translate.close()
 	menu.open()
 end
 
@@ -1417,8 +1682,15 @@ if not set_mode_from_name(opts.mode_on_start, true) then
 end
 
 mp.observe_property("sub-text", "string", on_sub_change)
+mp.observe_property("sub-start", "number", on_bitmap_sub_start)
 mp.observe_property("sid", "number", function()
 	ocr.reset()
+	auto_ocr_state.last_text = nil
+	auto_ocr_state.empty_streak = 0
+	if state == "ocr" then
+		clear_ocr_panel()
+		auto_ocr_state.force_next = true
+	end
 	timeline.schedule_reload(0.4)
 end)
 for _, prop in ipairs({ "sub-pos", "sub-margin-x", "sub-margin-y", "sub-align-x", "sub-align-y", "sub-use-margins" }) do
@@ -1443,12 +1715,37 @@ for _, prop in ipairs({ "sub-pos", "sub-margin-x", "sub-margin-y", "sub-align-x"
 end
 mp.register_event("file-loaded", function()
 	ocr.reset()
+	auto_ocr_state.last_text = nil
+	auto_ocr_state.empty_streak = 0
+	if state == "ocr" then
+		clear_ocr_panel()
+		auto_ocr_state.force_next = true
+	end
 	timeline.on_file_loaded()
+end)
+mp.register_event("seek", function()
+	if state == "ocr" then
+		ocr.cancel()
+		ocr.reset_auto()
+		auto_ocr_state.last_text = nil
+		auto_ocr_state.empty_streak = 0
+		auto_ocr_state.force_next = true
+		clear_ocr_panel()
+	end
+end)
+mp.register_event("playback-restart", function()
+	if state == "ocr" then
+		ocr.reset_auto()
+		auto_ocr_state.force_next = true
+		run_auto_ocr_step(true, ocr.is_bitmap_sub_track())
+		auto_ocr_state.force_next = false
+	end
 end)
 mp.add_periodic_timer(0.05, on_tick)
 mp.register_event("shutdown", function()
 	providers.cancel_requests()
-	ocr.cancel()
+	stop_auto_ocr()
+	ocr.shutdown()
 	if ocr_hide_timer then
 		ocr_hide_timer:kill()
 		ocr_hide_timer = nil
@@ -1495,4 +1792,8 @@ return {
 	panel_should_show = panel_should_show,
 	apply_line_result = apply_line_result,
 	set_mode_from_name = set_mode_from_name,
+	toggle_ocr_mode = toggle_ocr_mode,
+	get_state = function()
+		return state
+	end,
 }

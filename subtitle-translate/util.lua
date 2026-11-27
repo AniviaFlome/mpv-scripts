@@ -40,6 +40,51 @@ function M.utf8_sub(s, n)
 	return s:sub(1, pos - 1)
 end
 
+-- prefix fitting within max_bytes without splitting a multibyte UTF-8 sequence
+function M.utf8_truncate_bytes(s, max_bytes)
+	if type(s) ~= "string" or max_bytes <= 0 then
+		return ""
+	end
+	if #s <= max_bytes then
+		return s
+	end
+	local pos, len = 1, #s
+	while pos <= len do
+		local b = s:byte(pos)
+		local clen = 1
+		if b >= 0xF0 then
+			clen = 4
+		elseif b >= 0xE0 then
+			clen = 3
+		elseif b >= 0xC2 then
+			clen = 2
+		end
+		if pos + clen - 1 > max_bytes then
+			break
+		end
+		pos = pos + clen
+	end
+	return s:sub(1, pos - 1)
+end
+
+function M.has_control_chars(s)
+	return type(s) == "string" and s:find("[%z\1-\31\127]") ~= nil
+end
+
+-- Escapes a value for curl's -K / --config file syntax inside double quotes.
+function M.curl_config_quote(s)
+	s = tostring(s or "")
+	return '"'
+		.. s:gsub('[\\"\r\n\t]', {
+			["\\"] = "\\\\",
+			['"'] = '\\"',
+			["\r"] = "\\r",
+			["\n"] = "\\n",
+			["\t"] = "\\t",
+		})
+		.. '"'
+end
+
 function M.url_encode(s)
 	return (s:gsub("[^%w%-_.~]", function(c)
 		return string.format("%%%02X", c:byte())
@@ -109,7 +154,7 @@ M.ENTITIES = {
 	lt = "<",
 	gt = ">",
 	quot = '"',
-	apost = "'",
+	apos = "'",
 	nbsp = " ",
 	copy = M.utf8_chr(0xA9),
 	reg = M.utf8_chr(0xAE),
@@ -127,9 +172,9 @@ M.ENTITIES = {
 }
 
 function M.html_unescape(s)
-	local out = s:gsub("&(#x?)(%x+);", function(prefix, digits)
-		local cp = tonumber(digits, prefix == "#x" and 16 or 10)
-		if cp and cp >= 32 and cp <= 1114111 then
+	local out = s:gsub("&(#([xX]?))(%x+);", function(prefix, hex_flag, digits)
+		local cp = tonumber(digits, hex_flag ~= "" and 16 or 10)
+		if cp and cp >= 32 and cp <= 0x10FFFF and not (cp >= 0xD800 and cp <= 0xDFFF) then
 			return M.utf8_chr(cp)
 		end
 		return "&" .. prefix .. digits .. ";"
@@ -151,10 +196,26 @@ function M.clean_subtitle_text(text)
 end
 
 function M.ass_escape(s)
-	s = s:gsub("\\", "\\\\")
+	if type(s) ~= "string" then
+		return ""
+	end
+	s = s:gsub("\r\n", "\n"):gsub("\r", "\n")
+	-- Insert U+200B after literal backslash so \N, \n, \h, \{, \} stay inert in libass
+	s = s:gsub("\\", "\\\226\128\139")
 	s = s:gsub("{", "\\{"):gsub("}", "\\}")
 	s = s:gsub("\n", "\\N")
 	return s
+end
+
+function M.ass_sanitize_tag(s, fallback)
+	if type(s) ~= "string" then
+		return fallback or ""
+	end
+	local clean = M.trim((s:gsub("[{}\\\r\n]", "")))
+	if clean == "" then
+		return fallback or ""
+	end
+	return clean
 end
 
 function M.ass_color(rgb)
@@ -279,12 +340,13 @@ function M.expand_path(path)
 end
 
 -- locale-independent case fold for Turkish + general search.
--- shared by search box and translate history so both behave the same.
+-- folds İ, I, and ı all to i so both English (Inside -> inside) and Turkish
+-- (İstanbul/Işık/ışık) match cleanly regardless of keyboard layout.
 function M.fold(s)
 	if type(s) ~= "string" then
 		return ""
 	end
-	s = s:gsub("İ", "i"):gsub("I", "ı"):gsub("Ç", "ç"):gsub("Ğ", "ğ"):gsub("Ö", "ö"):gsub("Ş", "ş"):gsub("Ü", "ü")
+	s = s:gsub("İ", "i"):gsub("I", "i"):gsub("ı", "i"):gsub("Ç", "ç"):gsub("Ğ", "ğ"):gsub("Ö", "ö"):gsub("Ş", "ş"):gsub("Ü", "ü")
 	return s:lower()
 end
 
@@ -309,6 +371,72 @@ function M.read_secret_file(path)
 		return nil, "empty"
 	end
 	return value
+end
+
+local function utf8_chars(s)
+	local out = {}
+	local i, n = 1, #s
+	while i <= n do
+		local b = s:byte(i)
+		local len = 1
+		if b >= 0xF0 then
+			len = 4
+		elseif b >= 0xE0 then
+			len = 3
+		elseif b >= 0xC2 then
+			len = 2
+		end
+		out[#out + 1] = s:sub(i, i + len - 1)
+		i = i + len
+	end
+	return out
+end
+
+-- UTF-8 codepoint Levenshtein distance (O(min(m, n)) memory).
+function M.levenshtein(a, b)
+	if a == b then
+		return 0
+	end
+	if type(a) ~= "string" then
+		a = ""
+	end
+	if type(b) ~= "string" then
+		b = ""
+	end
+	local ca, cb = utf8_chars(a), utf8_chars(b)
+	local na, nb = #ca, #cb
+	if na == 0 then
+		return nb
+	end
+	if nb == 0 then
+		return na
+	end
+	if na < nb then
+		ca, cb = cb, ca
+		na, nb = nb, na
+	end
+	local prev = {}
+	local curr = {}
+	for j = 0, nb do
+		prev[j] = j
+	end
+	for i = 1, na do
+		curr[0] = i
+		local ai = ca[i]
+		for j = 1, nb do
+			local cost = (ai == cb[j]) and 0 or 1
+			local del = prev[j] + 1
+			local ins = curr[j - 1] + 1
+			local sub = prev[j - 1] + cost
+			local best = del < ins and del or ins
+			if sub < best then
+				best = sub
+			end
+			curr[j] = best
+		end
+		prev, curr = curr, prev
+	end
+	return prev[nb]
 end
 
 return M

@@ -40,7 +40,9 @@ local function probe_text(text, style, w, h, fs_px)
 	if not probe then
 		probe = mp.create_osd_overlay("ass-events")
 	end
-	local tags = "{\\an7\\pos(1,1)\\fn" .. style.font .. "\\fs" .. string.format("%.2f", fs_px) .. "\\bord0\\shad0"
+	local safe_font = util.ass_sanitize_tag(style.font, "sans-serif")
+	local pry = (type(style.playres_y) == "number" and style.playres_y > 0) and style.playres_y or 720
+	local tags = "{\\an7\\pos(1,1)\\fn" .. safe_font .. "\\fs" .. string.format("%.2f", fs_px) .. "\\bord0\\shad0"
 	if (style.bold or 0) ~= 0 then
 		tags = tags .. "\\b1"
 	end
@@ -48,7 +50,7 @@ local function probe_text(text, style, w, h, fs_px)
 		tags = tags .. "\\i1"
 	end
 	if (style.spacing or 0) ~= 0 then
-		tags = tags .. string.format("\\fsp%.2f", (style.spacing or 0) * (h / (style.playres_y or 720)))
+		tags = tags .. string.format("\\fsp%.2f", (style.spacing or 0) * (h / pry))
 	end
 	tags = tags .. "}"
 	probe.hidden = true
@@ -61,7 +63,7 @@ local function probe_text(text, style, w, h, fs_px)
 	end)
 	if not ok or type(rc) ~= "table" or rc.x0 == nil or rc.x1 == nil then
 		probe_ok = false
-		if opts.verbose then
+		if opts and opts.verbose then
 			util.log("hidden text measuring unavailable, using width estimation")
 		end
 		probe_cache[key] = false
@@ -222,8 +224,9 @@ function M.build_mirror_layout(text, w, h)
 end
 
 function M.build_native_layout(text, w, h, style, meas)
-	local scale = (style.playres_y or 720) > 0 and (h / style.playres_y) or 1
-	local fs = style.fontsize * scale
+	local pry = (type(style.playres_y) == "number" and style.playres_y > 0) and style.playres_y or 720
+	local scale = h / pry
+	local fs = (style.fontsize or 38) * scale
 	local ml = (style.margin_l or 0) * scale
 	local mr = (style.margin_r or 0) * scale
 	local mv = (style.margin_v or 0) * scale
@@ -403,11 +406,84 @@ function M.hit_test(layout, mx, my)
 	return best
 end
 
+local UNICODE_TRIM_PUNCT = {
+	["“"] = true,
+	["”"] = true,
+	["‘"] = true,
+	["’"] = true,
+	["«"] = true,
+	["»"] = true,
+	["‹"] = true,
+	["›"] = true,
+	["„"] = true,
+	["‟"] = true,
+	["′"] = true,
+	["″"] = true,
+	["‛"] = true,
+	["❝"] = true,
+	["❞"] = true,
+	["…"] = true,
+	["–"] = true,
+	["—"] = true,
+	["¡"] = true,
+	["¿"] = true,
+	["。"] = true,
+	["、"] = true,
+	["！"] = true,
+	["？"] = true,
+	["「"] = true,
+	["」"] = true,
+	["『"] = true,
+	["』"] = true,
+	["（"] = true,
+	["）"] = true,
+	["，"] = true,
+	["．"] = true,
+	["："] = true,
+	["；"] = true,
+	["《"] = true,
+	["》"] = true,
+	["　"] = true,
+}
+
 function M.clean_word(word)
-	-- ascii punctuation/space plus common unicode quotes/dashes/ellipsis
-	local w = word:gsub("^[%p%s]+", ""):gsub("[%p%s]+$", "")
-	w = w:gsub("^[“”‘’«»‹›„‟′″‛❝❞«»…–—]+", ""):gsub("[“”‘’«»‹›„‟′″‛❝❞«»…–—]+$", "")
-	w = util.trim(w)
+	if type(word) ~= "string" then
+		return nil
+	end
+	-- Split into UTF-8 codepoints so multi-byte letters (e.g. Turkish ş/ğ/Ü,
+	-- German ß, Cyrillic р) are never corrupted by byte-level [...] classes.
+	local chars = {}
+	local i, n = 1, #word
+	while i <= n do
+		local b = word:byte(i)
+		local clen = 1
+		if b >= 0xF0 then
+			clen = 4
+		elseif b >= 0xE0 then
+			clen = 3
+		elseif b >= 0xC2 then
+			clen = 2
+		end
+		chars[#chars + 1] = word:sub(i, i + clen - 1)
+		i = i + clen
+	end
+	local function is_trim(ch)
+		if #ch == 1 then
+			return ch:match("^[%p%s]$") ~= nil
+		end
+		return UNICODE_TRIM_PUNCT[ch] == true
+	end
+	local s, e = 1, #chars
+	while s <= e and is_trim(chars[s]) do
+		s = s + 1
+	end
+	while e >= s and is_trim(chars[e]) do
+		e = e - 1
+	end
+	if s > e then
+		return nil
+	end
+	local w = util.trim(table.concat(chars, "", s, e))
 	if w == "" or w:match("^[%d%p%s]+$") then
 		return nil
 	end

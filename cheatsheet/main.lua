@@ -10,6 +10,7 @@ local opts = {
 }
 
 (require 'mp.options').read_options(opts, "cheatsheet")
+opts.font_size = math.max(6, tonumber(opts.font_size) or 20)
 
 local active = false
 local overlay = mp.create_osd_overlay("ass-events")
@@ -22,6 +23,22 @@ local current_cat_idx = 1
 local current_scroll_idx = 1
 local search_query = ""
 local search_mode = false
+local search_capturing = false
+
+local function utf8_len(s)
+    if type(s) ~= "string" then return 0 end
+    local _, n = s:gsub("[^\128-\191]", "")
+    return n
+end
+
+local function ass_escape(s)
+    if type(s) ~= "string" then return "" end
+    s = s:gsub("\r\n", "\n"):gsub("\r", "\n")
+    s = s:gsub("\\", "\\\226\128\139")
+    s = s:gsub("{", "\\{"):gsub("}", "\\}")
+    s = s:gsub("\n", "\\N")
+    return s
+end
 
 local usage = {
     "ESC / ? : close",
@@ -34,7 +51,7 @@ local usage = {
 }
 
 local categories = {
-    { name = "Scripts", patterns = { "script", "^script_" } },
+    { name = "Scripts", patterns = { "script" } },
     { name = "Navigation", patterns = { "seek" } },
     { name = "Audio", patterns = { "volume", "mute", "audio" } },
     { name = "Subtitles", patterns = { "sub" } },
@@ -65,7 +82,7 @@ local function refresh_bindings()
     max_key_lens = {}
 
     for _, bind in ipairs(bindings) do
-        if bind.cmd and not bind.cmd:find("ignore") then
+        if type(bind.cmd) == "string" and not bind.cmd:match("^%s*ignore%s*$") then
             local key = bind.key
             if type(key) == "string" and key ~= "" then
                 local comment = bind.comment or bind.cmd
@@ -87,7 +104,7 @@ local function refresh_bindings()
                     table.insert(sorted_cats, cat)
                 end
 
-                local key_len = #key
+                local key_len = utf8_len(key)
                 if key_len > max_key_lens[cat] then
                     max_key_lens[cat] = key_len
                 end
@@ -128,8 +145,9 @@ local function get_visible_items()
                 local c = type(item.comment) == "string" and item.comment or ""
                 if k:lower():find(query, 1, true) or c:lower():find(query, 1, true) then
                     table.insert(results, { key = item.key, comment = item.comment, category = cat })
-                    if #k > search_max_key_len then
-                        search_max_key_len = #k
+                    local kl = utf8_len(k)
+                    if kl > search_max_key_len then
+                        search_max_key_len = kl
                     end
                 end
             end
@@ -172,9 +190,11 @@ local function draw_menu()
 
         local header
         if search_mode then
-            header = title
+            header = ass_escape(title)
+        elseif #sorted_cats == 0 then
+            header = ass_escape(title)
         else
-            header = string.format("%s  [%d/%d]", title, current_cat_idx, #sorted_cats)
+            header = string.format("%s  [%d/%d]", ass_escape(title), current_cat_idx, #sorted_cats)
         end
         table.insert(ass, "{\\b1}" .. header .. "{\\b0}\\N")
         table.insert(ass, "\\N")
@@ -195,11 +215,11 @@ local function draw_menu()
             if lines_rendered >= max_lines then break end
 
             local item = items[i]
-            local key_len = #(item.key or "")
-            local padding = string.rep(" ", mkl - key_len + 2)
+            local key_len = utf8_len(item.key or "")
+            local padding = string.rep(" ", math.max(2, mkl - key_len + 2))
 
-            local key = (item.key or ""):gsub("[{}\\]", "")
-            local comment = (item.comment or ""):gsub("[{}\\]", "")
+            local key = ass_escape(item.key or "")
+            local comment = ass_escape(item.comment or "")
 
             table.insert(ass, key .. padding .. comment .. "\\N")
             lines_rendered = lines_rendered + 1
@@ -213,7 +233,7 @@ local function draw_menu()
         if w and h then
             local usage_style = string.format(
                 "{\\an9\\pos(%d,10)\\fs%d\\bord1\\shad1\\1c&Heeeeee&\\4a&H99&}",
-                w - 10, opts.font_size - 2
+                w - 10, math.max(6, opts.font_size - 2)
             )
             table.insert(ass, usage_style)
             table.insert(ass, "USAGE:\\N")
@@ -270,15 +290,91 @@ local function increase_font_size()
 end
 
 local function decrease_font_size()
-    if opts.font_size > 4 then
-        opts.font_size = opts.font_size - 2
+    if opts.font_size > 6 then
+        opts.font_size = math.max(6, opts.font_size - 2)
         draw_menu()
+    end
+end
+
+local toggle_menu -- forward declaration
+local key_bindings -- local (was global): avoids polluting _G across twin loads
+
+local SEARCH_BINDINGS = {
+    "cheatsheet-search-input",
+    "cheatsheet-search-bs",
+    "cheatsheet-search-del",
+    "cheatsheet-search-enter",
+    "cheatsheet-search-kpenter",
+    "cheatsheet-search-esc",
+    "cheatsheet-search-space",
+}
+
+local function bind_menu_keys()
+    for _, bind in ipairs(key_bindings) do
+        local flags = bind.repeatable and { repeatable = true } or nil
+        mp.add_forced_key_binding(bind.key, bind.name, bind.fn, flags)
+    end
+end
+
+local function unbind_menu_keys()
+    for _, bind in ipairs(key_bindings) do
+        mp.remove_key_binding(bind.name)
+    end
+end
+
+local function unbind_search_keys()
+    search_capturing = false
+    for _, name in ipairs(SEARCH_BINDINGS) do
+        mp.remove_key_binding(name)
     end
 end
 
 local function exit_search()
     search_mode = false
     search_query = ""
+    current_scroll_idx = 1
+    draw_menu()
+end
+
+local function search_cancel()
+    unbind_search_keys()
+    if active then
+        bind_menu_keys()
+        exit_search()
+    end
+end
+
+local function search_lock()
+    unbind_search_keys()
+    if active then
+        bind_menu_keys()
+        if search_query == "" then
+            exit_search()
+        else
+            draw_menu()
+        end
+    end
+end
+
+local function search_backspace()
+    if #search_query > 0 then
+        -- utf-8 aware delete: step back over continuation bytes
+        local pos = #search_query
+        while pos > 1 and search_query:byte(pos) >= 0x80 and search_query:byte(pos) < 0xC0 do
+            pos = pos - 1
+        end
+        search_query = search_query:sub(1, pos - 1)
+    end
+    if #search_query == 0 then
+        search_cancel()
+        return
+    end
+    current_scroll_idx = 1
+    draw_menu()
+end
+
+local function search_append(ch)
+    search_query = search_query .. ch
     current_scroll_idx = 1
     draw_menu()
 end
@@ -294,39 +390,13 @@ local function handle_search_input(event)
             text = nil
         end
 
-        if key == "ESC" or key == "ENTER" or key == "KP_ENTER" then
-            -- ESC exits, ENTER locks results (keep filter, drop text capture)
-            if key == "ESC" then
-                exit_search()
-            end
-            mp.remove_key_binding("cheatsheet-search-input")
-            return
-        elseif key == "BS" or key == "DEL" then
-            if #search_query > 0 then
-                -- utf-8 aware delete: step back over continuation bytes
-                local pos = #search_query
-                while pos > 1 and search_query:byte(pos) >= 0x80 and search_query:byte(pos) < 0xC0 do
-                    pos = pos - 1
-                end
-                search_query = search_query:sub(1, pos - 1)
-            end
-            if #search_query == 0 then
-                exit_search()
-                mp.remove_key_binding("cheatsheet-search-input")
-                return
-            end
-        elseif text and #text >= 1 then
-            search_query = search_query .. text
+        if text and #text >= 1 then
+            search_append(text)
         elseif key == "SPACE" then
-            search_query = search_query .. " "
+            search_append(" ")
         elseif type(key) == "string" and #key == 1 then
-            search_query = search_query .. key
-        else
-            return
+            search_append(key)
         end
-
-        current_scroll_idx = 1
-        draw_menu()
     end
 end
 
@@ -334,13 +404,27 @@ local function start_search()
     search_mode = true
     search_query = ""
     current_scroll_idx = 1
-    draw_menu()
-
+    -- Unbind menu letter/nav keys while capturing search text so typing
+    -- q/j/k/h/l/+/-/= does not trigger menu actions instead of entering text.
+    unbind_menu_keys()
+    search_capturing = true
     mp.add_forced_key_binding("any_unicode", "cheatsheet-search-input", handle_search_input, { complex = true })
+    mp.add_forced_key_binding("BS", "cheatsheet-search-bs", search_backspace, { repeatable = true })
+    mp.add_forced_key_binding("DEL", "cheatsheet-search-del", search_backspace, { repeatable = true })
+    mp.add_forced_key_binding("ENTER", "cheatsheet-search-enter", search_lock)
+    mp.add_forced_key_binding("KP_ENTER", "cheatsheet-search-kpenter", search_lock)
+    mp.add_forced_key_binding("ESC", "cheatsheet-search-esc", search_cancel)
+    mp.add_forced_key_binding("SPACE", "cheatsheet-search-space", function() search_append(" ") end, { repeatable = true })
+    draw_menu()
 end
 
-local toggle_menu -- forward declaration
-local key_bindings -- local (was global): avoids polluting _G across twin loads
+local function close_or_exit_search()
+    if search_mode then
+        exit_search()
+        return
+    end
+    toggle_menu()
+end
 
 local function toggle()
     active = not active
@@ -357,19 +441,11 @@ local function toggle()
         search_mode = false
         search_query = ""
 
-        for _, bind in ipairs(key_bindings) do
-            local flags = bind.repeatable and "repeatable" or ""
-            mp.add_forced_key_binding(bind.key, bind.name, bind.fn, flags)
-        end
-
+        bind_menu_keys()
         draw_menu()
     else
-        mp.remove_key_binding("cheatsheet-search-input")
-
-        for _, bind in ipairs(key_bindings) do
-            mp.remove_key_binding(bind.name)
-        end
-
+        unbind_search_keys()
+        unbind_menu_keys()
         overlay:remove()
     end
 end
@@ -377,7 +453,7 @@ end
 toggle_menu = toggle
 
 key_bindings = {
-    { key = "ESC", name = "cheatsheet-close", fn = toggle },
+    { key = "ESC", name = "cheatsheet-close", fn = close_or_exit_search },
     { key = "q", name = "cheatsheet-quit", fn = toggle },
     { key = "j", name = "cheatsheet-down", fn = scroll_down, repeatable = true },
     { key = "DOWN", name = "cheatsheet-down-arrow", fn = scroll_down, repeatable = true },

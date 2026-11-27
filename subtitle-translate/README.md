@@ -11,8 +11,9 @@ mpv script that translates subtitles on screen. Hover a word for a dictionary po
 
 | Key | Action |
 | --- | --- |
-| `Alt+t` | Cycle modes: off → hover dictionary → on-demand panel → always-on panel |
-| `Alt+y` | OCR current frame (hardsubs); press again to hide |
+| `Alt+t` | Cycle modes: off → hover dictionary → on-demand panel → always-on panel → auto OCR |
+| `Alt+y` | OCR current frame (hardsubs / bitmap subs); press again to hide |
+| `Alt+Y` | Toggle auto-OCR mode (activates automatically on subtitle change) |
 | `Ctrl+y` | Pin the mode 2 panel until the subtitle changes |
 | `Alt+m` | Session-only settings menu |
 | `Alt+k` | Dictionary search |
@@ -29,6 +30,7 @@ Keys
 | `key_cycle_mode` | `Alt+t` | |
 | `key_dict_box` | `Alt+k` | |
 | `key_ocr` | `Alt+y` | |
+| `key_ocr_auto` | `Alt+Y` | |
 | `key_settings_menu` | `Alt+m` | |
 | `key_show_translation` | `Ctrl+y` | |
 | `key_translate_box` | `Alt+K` | |
@@ -39,8 +41,8 @@ Translation
 | --- | --- | --- |
 | `lang_from` | `en` | |
 | `lang_to` | `tr` | |
-| `mode_on_start` | `off` | `off` / `dict` / `ondemand` / `always` |
-| `provider` | `mymemory` | `mymemory` / `google` / `duckduckgo` / `lingva` / `libretranslate` / `deepl` / `yandex` |
+| `mode_on_start` | `off` | `off` / `dict` / `ondemand` / `always` / `ocr` |
+| `provider` | `mymemory` | `mymemory` / `google` / `duckduckgo` / `lingva` / `libretranslate` / `deepl` / `yandex` / `ollama` |
 | `word_provider` | `cambridge` | `tureng` / `cambridge` / `wiktionary` / `reverso` |
 
 Panel
@@ -140,11 +142,23 @@ Yandex
 | `yandex_folder_id` | _(empty)_ | Folder ID |
 | `yandex_folder_id_path` | _(empty)_ | Path for the secret |
 
-`mymemory` (without email), `google` and `duckduckgo` need no credentials.
+Ollama (local or remote LLM)
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `ollama_url` | `http://127.0.0.1:11434` | Ollama server URL |
+| `ollama_model` | _(empty)_ | Model name (e.g. `translategemma:4b`; required or pick in `Alt+m`) |
+| `ollama_timeout` | `30` | Request timeout in seconds |
+| `ollama_keep_alive` | `10m` | Keep model loaded in memory (`0` unloads immediately) |
+| `ollama_prompt` | _(empty)_ | Optional prompt template (`{from}`, `{to}`, `{from_code}`, `{to_code}`, `{text}`) |
+| `ollama_api_key` | _(empty)_ | Optional Bearer token for remote/proxied Ollama |
+| `ollama_api_path` | _(empty)_ | Path for the secret |
+
+`mymemory` (without email), `google`, `duckduckgo`, and local `ollama` need no credentials.
 
 ## OCR
 
-`Alt+y` captures a frame, recognizes it, translates, and shows the panel.
+`Alt+y` runs one-shot OCR on the current frame. `Alt+Y` (or mode 4 via `Alt+t`) enables auto-OCR mode, which automatically detects subtitle changes (both burned-in hardsubs via fast visual change detection and bitmap tracks like PGS/VobSub via subtitle timing events) and translates them continuously.
 
 General
 
@@ -152,6 +166,16 @@ General
 | --- | --- | --- |
 | `ocr_enabled` | `yes` | |
 | `ocr_backend` | `tesseract` | `tesseract` / `custom` / `rapidocr` / `easyocr` / `paddleocr` / `baiduocr` |
+| `ocr_daemon` | `yes` | Keep Python OCR models hot in a local Unix-socket worker (stops on mpv exit) |
+| `ocr_daemon_idle_timeout` | `3600` | Seconds of inactivity before worker exits (`0` disables idle exit) |
+| `ocr_threads` | `4` | ONNX Runtime CPU threads for RapidOCR worker |
+| `ocr_model_dir` | _(empty)_ | Optional directory with custom `det.onnx`, `rec.onnx`, `dict.txt` for RapidOCR |
+| `ocr_capture_mode` | `auto` | `auto` (subtitles for PGS/VobSub, video for hardsubs) / `video` / `subtitles` |
+| `ocr_auto_method` | `analysis` | `analysis` (2-stage stability + diff gating) / `period` (fixed interval) |
+| `ocr_auto_interval` | `0.3` | Auto-OCR check interval in seconds |
+| `ocr_stable_sim` | `0.80` | Minimum frame-to-frame similarity to consider subtitle stable |
+| `ocr_diff_sim` | `0.93` | Similarity threshold below which subtitle is treated as changed |
+| `ocr_text_diff` | `2` | Max UTF-8 edit distance treated as OCR jitter (ignored) |
 | `ocr_crop_h` | `0.25` | |
 | `ocr_scale` | `2` | |
 | `ocr_sharpen` | yes | |
@@ -159,7 +183,7 @@ General
 | `ocr_min_chars` | `2` | Drop shorter reads |
 | `ocr_max_chars` | `200` | Drop longer reads |
 | `ocr_min_alpha_ratio` | `0.5` | Drop symbol soup (`0` disables) |
-| `ocr_display_seconds` | `5` | Auto-hide panel |
+| `ocr_display_seconds` | `5` | Auto-hide panel in one-shot mode (`0` disables) |
 
 Tesseract only
 

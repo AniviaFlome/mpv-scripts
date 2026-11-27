@@ -2,3 +2,5 @@
 *.mkv
 *.avi
 *.webm
+__pycache__/
+*.pyc

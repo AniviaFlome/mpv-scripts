@@ -19,36 +19,56 @@ function M.cancel_requests()
 	req_gen = req_gen + 1
 end
 
-local function http_request(def, cb)
+local function http_request(def, cb, retried)
 	req_seq = req_seq + 1
 	local seq = req_seq
 	local gen = req_gen
 	local tm = tonumber(def.timeout) or 10
 	local url = def.url
-	-- reject option-injection / non-http URLs from user-controlled instances
-	if type(url) ~= "string" or not url:match("^https?://") then
+	-- reject option-injection / non-http URLs / control chars
+	if type(url) ~= "string" or not url:match("^https?://") or util.has_control_chars(url) then
 		cb(nil, "refusing unsafe URL")
 		return
 	end
-	local args = { "curl", "-sS", "-L", "--compressed", "--max-time", tostring(tm), "-A", def.ua or NEUTRAL_UA }
+	-- Pass URL, headers, and body via curl -K - over stdin_data so secrets
+	-- never appear in /proc/<pid>/cmdline and large bodies never hit ARG_MAX.
+	local cfg = {
+		"url = " .. util.curl_config_quote(url),
+		"user-agent = " .. util.curl_config_quote(def.ua or NEUTRAL_UA),
+	}
 	if def.headers then
 		for _, header in ipairs(def.headers) do
-			args[#args + 1] = "-H"
-			args[#args + 1] = header
+			if type(header) ~= "string" or util.has_control_chars(header) then
+				cb(nil, "refusing unsafe HTTP header")
+				return
+			end
+			cfg[#cfg + 1] = "header = " .. util.curl_config_quote(header)
 		end
 	end
 	if def.body then
-		args[#args + 1] = "--data-raw"
-		args[#args + 1] = def.body
+		cfg[#cfg + 1] = "data-raw = " .. util.curl_config_quote(def.body)
 	end
-	args[#args + 1] = "--"
-	args[#args + 1] = url
+	local args = {
+		"curl",
+		"-sS",
+		"-L",
+		"--compressed",
+		"--proto",
+		"=http,https",
+		"--proto-redir",
+		"=http,https",
+		"--max-time",
+		tostring(tm),
+		"-K",
+		"-",
+	}
 	if opts.verbose then
 		util.log("request [" .. seq .. "] " .. (def.method_label or def.url))
 	end
 	mp.command_native_async({
 		name = "subprocess",
 		args = args,
+		stdin_data = table.concat(cfg, "\n") .. "\n",
 		capture_stdout = true,
 		capture_stderr = true,
 		playback_only = false,
@@ -59,18 +79,17 @@ local function http_request(def, cb)
 		end
 		if not success or not result or result.status ~= 0 then
 			local killed = type(result) == "table" and type(result.status) == "number" and result.status < 0
-			if killed and not def._retried then
+			if killed and not retried then
 				-- killed by signal: retry once
 				if opts.verbose then
 					util.log("request [" .. seq .. "] killed, retrying")
 				end
-				def._retried = true
 				mp.add_timeout(1.5, function()
 					if gen ~= req_gen then
 						cb(nil, "cancelled")
 						return
 					end
-					http_request(def, cb)
+					http_request(def, cb, true)
 				end)
 				return
 			end
@@ -93,23 +112,23 @@ local function parse_google(body)
 		return nil, "google blocked this request (bot check) — set provider=mymemory"
 	end
 	local data = utils.parse_json(body)
-	if not data then
+	if type(data) ~= "table" then
 		return nil, "invalid response from google"
 	end
 	local parts = {}
-	if data.sentences then
+	if type(data.sentences) == "table" then
 		for _, s in ipairs(data.sentences) do
-			if type(s.trans) == "string" then
+			if type(s) == "table" and type(s.trans) == "string" then
 				parts[#parts + 1] = s.trans
 			end
 		end
 	end
 	local sentence = table.concat(parts)
 	local groups
-	if data.dict then
+	if type(data.dict) == "table" then
 		groups = {}
 		for _, g in ipairs(data.dict) do
-			if type(g.pos) == "string" and type(g.terms) == "table" then
+			if type(g) == "table" and type(g.pos) == "string" and type(g.terms) == "table" then
 				local terms = {}
 				for _, t in ipairs(g.terms) do
 					if type(t) == "string" and t ~= "" then
@@ -165,7 +184,7 @@ providers.google = {
 
 local function parse_lingva(body)
 	local data = utils.parse_json(body)
-	if not data then
+	if type(data) ~= "table" then
 		return nil, "invalid response from lingva"
 	end
 	if data.error or type(data.translation) ~= "string" then
@@ -219,19 +238,12 @@ end
 
 providers.mymemory = {
 	sentence = function(text, cb)
-		local q = text
-		if #q > 480 then
-			q = q:sub(1, 480)
-			-- never split a multibyte char at the cut
-			while #q > 0 and q:byte(-1) >= 0x80 and q:byte(-1) < 0xC0 do
-				q = q:sub(1, -2)
-			end
-		end
+		local q = util.utf8_truncate_bytes(text, 480)
 		local url = "https://api.mymemory.translated.net/get?q="
 			.. util.url_encode(q)
 			.. "&langpair="
 			.. util.url_encode(opts.lang_from .. "|" .. opts.lang_to)
-		if opts.mymemory_email ~= "" then
+		if type(opts.mymemory_email) == "string" and opts.mymemory_email ~= "" then
 			url = url .. "&de=" .. util.url_encode(opts.mymemory_email)
 		end
 		http_request({ url = url, method_label = "GET mymemory" }, function(body, err)
@@ -247,7 +259,7 @@ providers.mymemory = {
 
 local function parse_libretranslate(body)
 	local data = utils.parse_json(body)
-	if not data then
+	if type(data) ~= "table" then
 		return nil, "invalid response from libretranslate"
 	end
 	if data.error then
@@ -272,7 +284,7 @@ providers.libretranslate = {
 			.. "&target="
 			.. util.url_encode(opts.lang_to)
 			.. "&format=text"
-		if opts.libretranslate_api_key ~= "" then
+		if type(opts.libretranslate_api_key) == "string" and opts.libretranslate_api_key ~= "" then
 			body = body .. "&apikey=" .. util.url_encode(opts.libretranslate_api_key)
 		end
 		http_request({
@@ -292,13 +304,17 @@ providers.libretranslate = {
 
 local function parse_deepl(body)
 	local data = utils.parse_json(body)
-	if not data then
+	if type(data) ~= "table" then
 		return nil, "invalid response from deepl"
 	end
 	if data.message then
 		return nil, "deepl: " .. tostring(data.message)
 	end
-	if not data.translations or not data.translations[1] or type(data.translations[1].text) ~= "string" then
+	if
+		type(data.translations) ~= "table"
+		or type(data.translations[1]) ~= "table"
+		or type(data.translations[1].text) ~= "string"
+	then
 		return nil, "deepl returned no translation"
 	end
 	return data.translations[1].text
@@ -325,7 +341,7 @@ end
 
 providers.deepl = {
 	sentence = function(text, cb)
-		if opts.deepl_api_key == "" then
+		if type(opts.deepl_api_key) ~= "string" or opts.deepl_api_key == "" then
 			cb(nil, "deepl needs a free API key (deepl.com/pro-api) — set deepl_api_key")
 			return
 		end
@@ -358,7 +374,7 @@ providers.deepl = {
 
 local function parse_yandex(body)
 	local data = utils.parse_json(body)
-	if not data then
+	if type(data) ~= "table" then
 		return nil, "invalid response from yandex"
 	end
 	if
@@ -384,14 +400,14 @@ end
 
 providers.yandex = {
 	sentence = function(text, cb)
-		if opts.yandex_api_key == "" then
+		if type(opts.yandex_api_key) ~= "string" or opts.yandex_api_key == "" then
 			cb(nil, "yandex needs a service-account API key — set yandex_api_key (and yandex_folder_id)")
 			return
 		end
 		local target = sanitize_lang(opts.lang_to, "en")
 		local source = sanitize_lang(opts.lang_from, "auto")
 		local body = '{"texts":[' .. json_quote(text) .. '],"targetLanguageCode":' .. json_quote(target)
-		if opts.yandex_folder_id ~= "" then
+		if type(opts.yandex_folder_id) == "string" and opts.yandex_folder_id ~= "" then
 			body = body .. ',"folderId":' .. json_quote(opts.yandex_folder_id)
 		end
 		if source ~= "" and source ~= "auto" then
@@ -415,6 +431,227 @@ providers.yandex = {
 		end)
 	end,
 }
+
+local OLLAMA_LANGS = {
+	en = "English",
+	tr = "Turkish",
+	de = "German",
+	fr = "French",
+	es = "Spanish",
+	it = "Italian",
+	pt = "Portuguese",
+	ru = "Russian",
+	uk = "Ukrainian",
+	ja = "Japanese",
+	zh = "Chinese",
+	ko = "Korean",
+	ar = "Arabic",
+	fa = "Persian",
+	hi = "Hindi",
+	nl = "Dutch",
+	pl = "Polish",
+	vi = "Vietnamese",
+	th = "Thai",
+	id = "Indonesian",
+	el = "Greek",
+	he = "Hebrew",
+	sv = "Swedish",
+	ro = "Romanian",
+	cs = "Czech",
+	da = "Danish",
+	fi = "Finnish",
+	no = "Norwegian",
+	hu = "Hungarian",
+	bg = "Bulgarian",
+}
+
+local function ollama_lang_name(code)
+	local c = util.trim(tostring(code or "")):lower()
+	local base = c:match("^([a-z]+)") or c
+	return OLLAMA_LANGS[c] or OLLAMA_LANGS[base] or code
+end
+
+local function build_ollama_prompt(text)
+	local from_code = sanitize_lang(opts.lang_from, "auto")
+	local to_code = sanitize_lang(opts.lang_to, "en")
+	local from_name = from_code == "auto" and "source" or ollama_lang_name(from_code)
+	local to_name = ollama_lang_name(to_code)
+	local custom = type(opts.ollama_prompt) == "string" and util.trim(opts.ollama_prompt) or ""
+	if custom ~= "" then
+		local out = custom
+			:gsub("{from_code}", function()
+				return from_code
+			end)
+			:gsub("{to_code}", function()
+				return to_code
+			end)
+			:gsub("{from}", function()
+				return from_name
+			end)
+			:gsub("{to}", function()
+				return to_name
+			end)
+			:gsub("{text}", function()
+				return text
+			end)
+		return out
+	end
+	if from_code == "auto" or from_code == "" then
+		return "You are a professional translator into "
+			.. to_name
+			.. " ("
+			.. to_code
+			.. "). Detect the source language automatically and accurately convey the meaning and nuances of the original text while adhering to "
+			.. to_name
+			.. " grammar, vocabulary, and cultural sensitivities. Produce only the "
+			.. to_name
+			.. " translation, without any additional explanations or commentary. Please translate the following text into "
+			.. to_name
+			.. ":\n\n\n"
+			.. text
+	end
+	return "You are a professional "
+		.. from_name
+		.. " ("
+		.. from_code
+		.. ") to "
+		.. to_name
+		.. " ("
+		.. to_code
+		.. ") translator. Your goal is to accurately convey the meaning and nuances of the original "
+		.. from_name
+		.. " text while adhering to "
+		.. to_name
+		.. " grammar, vocabulary, and cultural sensitivities. Produce only the "
+		.. to_name
+		.. " translation, without any additional explanations or commentary. Please translate the following "
+		.. from_name
+		.. " text into "
+		.. to_name
+		.. ":\n\n\n"
+		.. text
+end
+
+local function parse_ollama(body)
+	local data = utils.parse_json(body)
+	if type(data) ~= "table" then
+		return nil, "invalid response from ollama"
+	end
+	if data.error then
+		return nil, "ollama: " .. tostring(data.error)
+	end
+	local content = nil
+	if type(data.message) == "table" and type(data.message.content) == "string" then
+		content = data.message.content
+	elseif type(data.response) == "string" then
+		content = data.response
+	end
+	if type(content) ~= "string" then
+		return nil, "ollama returned no translation"
+	end
+	-- Strip optional reasoning traces from thinking-capable models
+	content = content:gsub("<think>.-</think>", "")
+	content = util.trim(content)
+	if content == "" then
+		return nil, "ollama returned no translation"
+	end
+	return content
+end
+
+local function parse_ollama_tags(body)
+	local data = utils.parse_json(body)
+	if type(data) ~= "table" or type(data.models) ~= "table" then
+		return nil
+	end
+	local out = {}
+	local seen = {}
+	for _, m in ipairs(data.models) do
+		if type(m) == "table" then
+			local name = type(m.name) == "string" and m.name or (type(m.model) == "string" and m.model or nil)
+			if name and name ~= "" and not seen[name] then
+				seen[name] = true
+				out[#out + 1] = name
+			end
+		end
+	end
+	if #out == 0 then
+		return nil
+	end
+	return out
+end
+
+providers.ollama = {
+	sentence = function(text, cb)
+		local model = type(opts.ollama_model) == "string" and util.trim(opts.ollama_model) or ""
+		if model == "" then
+			cb(nil, "ollama needs a model — set ollama_model or choose one in settings")
+			return
+		end
+		local base = type(opts.ollama_url) == "string" and util.trim(opts.ollama_url) or ""
+		if base == "" then
+			base = "http://127.0.0.1:11434"
+		end
+		base = base:gsub("/+$", "")
+		local prompt = build_ollama_prompt(text)
+		local body = '{"model":'
+			.. json_quote(model)
+			.. ',"messages":[{"role":"user","content":'
+			.. json_quote(prompt)
+			.. '}],"stream":false,"options":{"temperature":0}'
+		local keep_alive = type(opts.ollama_keep_alive) == "string" and util.trim(opts.ollama_keep_alive) or ""
+		if keep_alive ~= "" then
+			body = body .. ',"keep_alive":' .. json_quote(keep_alive)
+		end
+		body = body .. "}"
+		local headers = { "Content-Type: application/json" }
+		local api_key = type(opts.ollama_api_key) == "string" and util.trim(opts.ollama_api_key) or ""
+		if api_key ~= "" then
+			headers[#headers + 1] = "Authorization: Bearer " .. api_key
+		end
+		local timeout = tonumber(opts.ollama_timeout) or 30
+		if timeout < 1 then
+			timeout = 30
+		end
+		http_request({
+			url = base .. "/api/chat",
+			method_label = "POST ollama (" .. model .. ")",
+			headers = headers,
+			body = body,
+			timeout = timeout,
+		}, function(resp, err)
+			if not resp then
+				cb(nil, err)
+				return
+			end
+			cb(parse_ollama(resp))
+		end)
+	end,
+}
+
+function M.list_ollama_models(cb)
+	local base = type(opts.ollama_url) == "string" and util.trim(opts.ollama_url) or ""
+	if base == "" then
+		base = "http://127.0.0.1:11434"
+	end
+	base = base:gsub("/+$", "")
+	local headers = nil
+	local api_key = type(opts.ollama_api_key) == "string" and util.trim(opts.ollama_api_key) or ""
+	if api_key ~= "" then
+		headers = { "Authorization: Bearer " .. api_key }
+	end
+	http_request({
+		url = base .. "/api/tags",
+		method_label = "GET ollama tags",
+		headers = headers,
+		timeout = 3,
+	}, function(resp, err)
+		if not resp then
+			cb(nil, err)
+			return
+		end
+		cb(parse_ollama_tags(resp))
+	end)
+end
 
 local ddg_vqd = nil
 
@@ -595,7 +832,12 @@ lookup_word_via = function(source, word, cb)
 		if opts.verbose then
 			util.log("cache hit: wordprov " .. source)
 		end
+		local gen = req_gen
 		mp.add_timeout(0, function()
+			if gen ~= req_gen then
+				cb(source, nil, "cancelled")
+				return
+			end
 			cb(source, cached)
 		end)
 		return
@@ -704,9 +946,18 @@ local function cambridge_fetch_dataset(dataset, prefix, cb)
 end
 
 local function cambridge_suggest(prefix, cb)
+	local gen = req_gen
 	local primary = (opts.lang_from == "tr") and "turkish-english" or "english-turkish"
 	cambridge_fetch_dataset(primary, prefix, function(first)
+		if gen ~= req_gen then
+			cb(nil, "cancelled")
+			return
+		end
 		cambridge_fetch_dataset("english", prefix, function(second)
+			if gen ~= req_gen then
+				cb(nil, "cancelled")
+				return
+			end
 			if not first or #first == 0 then
 				cb(second)
 				return
@@ -756,7 +1007,7 @@ end
 -- tureng lacks public autocomplete; scrape result page terms for prefix matches
 local function tureng_suggest(prefix, cb)
 	local single = prefix:match("^(%S+)$")
-	if not single or #single < 2 then
+	if not single or util.utf8_len(single) < 2 then
 		cb(nil)
 		return
 	end
@@ -787,13 +1038,13 @@ local function tureng_suggest(prefix, cb)
 			cb(nil)
 			return
 		end
-		local q = single:lower()
+		local q = util.fold(single)
 		local seen = {}
 		local out = {}
 		for _, e in ipairs(res.entries) do
 			for _, cand in ipairs({ e.src, e.term }) do
 				local word = util.trim(cand or "")
-				if word ~= "" and not seen[word] and word:lower():sub(1, #q) == q then
+				if word ~= "" and not seen[word] and util.fold(word):sub(1, #q) == q then
 					seen[word] = true
 					out[#out + 1] = word
 					if #out >= 15 then
@@ -843,7 +1094,7 @@ function M.suggest(prefix, cb)
 		cb({})
 		return
 	end
-	local cache_key = source .. "|" .. prefix:lower()
+	local cache_key = source .. "|" .. tostring(opts.lang_from or "") .. "|" .. util.fold(prefix)
 	local cached = suggest_cache_get(cache_key)
 	if cached then
 		cb(cached)
@@ -914,12 +1165,21 @@ function M.lookup(kind, text, cb)
 		if opts.verbose then
 			util.log("cache hit: " .. kind)
 		end
+		local gen = req_gen
 		mp.add_timeout(0, function()
+			if gen ~= req_gen then
+				cb(nil, "cancelled")
+				return
+			end
 			cb(cached)
 		end)
 		return
 	end
 	if kind == "word" and not provider.word then
+		if type(provider.sentence) ~= "function" then
+			cb(nil, "provider '" .. tostring(opts.provider) .. "' does not support word translation")
+			return
+		end
 		provider.sentence(text, function(res, err)
 			if res then
 				res = { main = res }
@@ -932,6 +1192,10 @@ function M.lookup(kind, text, cb)
 		return
 	end
 	local fn = kind == "word" and provider.word or provider.sentence
+	if type(fn) ~= "function" then
+		cb(nil, "provider '" .. tostring(opts.provider) .. "' does not support " .. tostring(kind) .. " translation")
+		return
+	end
 	fn(text, function(res, err)
 		if res then
 			cache.store(key, res, kind == "sentence")
@@ -949,6 +1213,8 @@ M.parse = {
 	libretranslate = parse_libretranslate,
 	deepl = parse_deepl,
 	yandex = parse_yandex,
+	ollama = parse_ollama,
+	ollama_tags = parse_ollama_tags,
 	duckduckgo = parse_duckduckgo,
 	duckduckgo_vqd = parse_ddg_vqd,
 	cambridge_suggest = parse_cambridge_suggest,
@@ -959,9 +1225,26 @@ M.parse = {
 -- word backends
 local CAMBRIDGE_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0"
 
-local function strip_ws(s)
-	return util.trim((s:gsub("%s+", " ")))
-end
+local REVERSO_LANGS = {
+	en = "english",
+	tr = "turkish",
+	de = "german",
+	fr = "french",
+	es = "spanish",
+	it = "italian",
+	pt = "portuguese",
+	ru = "russian",
+	ja = "japanese",
+	zh = "chinese",
+	ko = "korean",
+	ar = "arabic",
+	nl = "dutch",
+	pl = "polish",
+	he = "hebrew",
+	ro = "romanian",
+	sv = "swedish",
+	uk = "ukrainian",
+}
 
 local function parse_cambridge(html)
 	local groups = {}
@@ -969,8 +1252,8 @@ local function parse_cambridge(html)
 	for pos, tr in
 		html:gmatch('<span class="pos dpos[^"]*"[^>]*>([^<]+)</span>.-<span class="trans dtrans[^"]*"[^>]*>(.-)</span>')
 	do
-		pos = util.trim(util.strip_tags(pos))
-		tr = util.strip_tags(tr)
+		pos = util.trim(util.html_unescape(util.strip_tags(pos)))
+		tr = util.html_unescape(util.strip_tags(tr))
 		if cur and cur.pos == pos then
 			cur.terms[#cur.terms + 1] = tr
 		else
@@ -979,6 +1262,9 @@ local function parse_cambridge(html)
 		end
 	end
 	local ipa = html:match('<span class="ipa dipa[^"]*"[^>]*>([^<]+)</span>')
+	if ipa then
+		ipa = util.html_unescape(ipa)
+	end
 	if #groups == 0 and not ipa then
 		return nil
 	end
@@ -992,12 +1278,16 @@ local function parse_wiktionary(body)
 	end
 	local lines = {}
 	for lang_key, entries in pairs(data) do
-		if lang_key == opts.lang_from then
+		if lang_key == opts.lang_from and type(entries) == "table" then
 			for _, entry in ipairs(entries) do
-				for _, def in ipairs(entry.definitions or {}) do
-					local d = util.strip_tags(def.definition or "")
-					if d ~= "" then
-						lines[#lines + 1] = d
+				if type(entry) == "table" and type(entry.definitions) == "table" then
+					for _, def in ipairs(entry.definitions) do
+						if type(def) == "table" and type(def.definition) == "string" then
+							local d = util.html_unescape(util.strip_tags(def.definition))
+							if d ~= "" then
+								lines[#lines + 1] = d
+							end
+						end
 					end
 				end
 			end
@@ -1012,8 +1302,8 @@ end
 local function parse_reverso(html)
 	local pairs_out = {}
 	for src, trg in html:gmatch('<div class="src ltr">(.-)</div>.-<div class="trg ltr">(.-)</div>') do
-		src = util.strip_tags(src)
-		trg = util.strip_tags(trg)
+		src = util.html_unescape(util.strip_tags(src))
+		trg = util.html_unescape(util.strip_tags(trg))
 		if src ~= "" and trg ~= "" then
 			pairs_out[#pairs_out + 1] = src .. " — " .. trg
 		end
@@ -1025,13 +1315,6 @@ local function parse_reverso(html)
 		return nil
 	end
 	return { lines = pairs_out }
-end
-
-local function cambridge_dir(lang)
-	if lang == "tr" then
-		return "turkish-english"
-	end
-	return "english-turkish"
 end
 
 local function cambridge_word(word, cb)
@@ -1075,8 +1358,13 @@ local function wiktionary_word(word, cb)
 	end)
 end
 
+local function reverso_lang_name(code)
+	local c = util.trim(tostring(code or "")):lower()
+	return REVERSO_LANGS[c] or util.url_encode(c)
+end
+
 local function reverso_word(word, cb)
-	local pair = opts.lang_from .. "-" .. opts.lang_to
+	local pair = reverso_lang_name(opts.lang_from) .. "-" .. reverso_lang_name(opts.lang_to)
 	local url = "https://context.reverso.net/translation/" .. pair .. "/" .. util.url_encode(word)
 	http_request({
 		url = url,
@@ -1086,22 +1374,12 @@ local function reverso_word(word, cb)
 			cb(nil, err)
 			return
 		end
-		local pairs_out = {}
-		for src, trg in body:gmatch('<div class="src ltr">(.-)</div>.-<div class="trg ltr">(.-)</div>') do
-			src = util.strip_tags(src)
-			trg = util.strip_tags(trg)
-			if src ~= "" and trg ~= "" then
-				pairs_out[#pairs_out + 1] = src .. " — " .. trg
-			end
-			if #pairs_out >= 6 then
-				break
-			end
-		end
-		if #pairs_out == 0 then
+		local res = parse_reverso(body)
+		if not res then
 			cb(nil, "reverso: no results for '" .. word .. "'")
 			return
 		end
-		cb({ lines = pairs_out })
+		cb(res)
 	end)
 end
 

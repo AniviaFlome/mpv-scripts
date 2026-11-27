@@ -17,6 +17,7 @@ local cache_file = nil
 local cache_dir = nil
 local dirty = false
 local save_timer = nil
+local save_seq = 0
 
 local function log(text)
 	if opts and opts.verbose then
@@ -36,11 +37,11 @@ local function disk_enabled()
 	return opts and opts.disk_cache and cache_file ~= nil
 end
 
--- disk cache: XDG_CACHE_HOME only, else memory-only
+-- disk cache: explicit cache_dir (with ~ expansion) or XDG_CACHE_HOME, else memory-only
 local function resolve_cache_file()
 	local dir = nil
-	if opts and type(opts.cache_dir) == "string" and opts.cache_dir ~= "" then
-		dir = opts.cache_dir
+	if opts and type(opts.cache_dir) == "string" and util.trim(opts.cache_dir) ~= "" then
+		dir = util.expand_path(util.trim(opts.cache_dir)):gsub("/+$", "")
 	else
 		local xdg = os.getenv("XDG_CACHE_HOME")
 		if type(xdg) == "string" and xdg:match("^/") then
@@ -115,24 +116,38 @@ function M.save_now()
 	pcall(function()
 		mp.command_native({
 			name = "subprocess",
-			args = { "mkdir", "-p", cache_dir },
+			args = { "mkdir", "-p", "--", cache_dir },
 			playback_only = false,
 		})
 	end)
-	local tmp = cache_file .. ".tmp"
+	save_seq = save_seq + 1
+	local tmp = string.format(
+		"%s.tmp.%d.%d.%06x",
+		cache_file,
+		save_seq,
+		math.floor((mp.get_time() or 0) * 1000) % 1000000,
+		math.random(0, 0xFFFFFF)
+	)
 	local f, ferr = io.open(tmp, "w")
 	if not f then
 		log("disk cache: cannot write " .. tmp .. ": " .. tostring(ferr))
 		return false
 	end
-	f:write(json)
+	local ok_write, werr = f:write(json)
 	local ok_close, cerr = f:close()
+	if not ok_write then
+		os.remove(tmp)
+		log("disk cache: write failed: " .. tostring(werr))
+		return false
+	end
 	if not ok_close then
+		os.remove(tmp)
 		log("disk cache: close failed: " .. tostring(cerr))
 		return false
 	end
 	local ok_ren, rerr = os.rename(tmp, cache_file)
 	if not ok_ren then
+		os.remove(tmp)
 		log("disk cache: rename failed: " .. tostring(rerr))
 		return false
 	end
@@ -179,16 +194,24 @@ local function load()
 		log("disk cache: unreadable file, starting cold")
 		return
 	end
-	table.sort(data.entries, function(a, b)
+	local valid = {}
+	for _, e in ipairs(data.entries) do
+		if type(e) == "table" and type(e.key) == "string" and e.value ~= nil then
+			valid[#valid + 1] = e
+		end
+	end
+	table.sort(valid, function(a, b)
 		return (tonumber(a.used) or 0) < (tonumber(b.used) or 0)
 	end)
 	local limit = max_entries()
+	local start_idx = math.max(1, #valid - limit + 1)
 	local loaded = 0
-	for _, e in ipairs(data.entries) do
+	for i = start_idx, #valid do
+		local e = valid[i]
 		if cache_count >= limit then
 			break
 		end
-		if type(e) == "table" and type(e.key) == "string" and e.value ~= nil and cache[e.key] == nil then
+		if cache[e.key] == nil then
 			cache[e.key] = e.value
 			persist[e.key] = true
 			touch(e.key)
@@ -200,13 +223,27 @@ local function load()
 end
 
 function M.init(o)
+	if save_timer then
+		save_timer:kill()
+		save_timer = nil
+	end
 	opts = o
+	cache = {}
+	touched = {}
+	persist = {}
+	use_seq = 0
+	cache_count = 0
+	dirty = false
 	cache_file, cache_dir = resolve_cache_file()
 	load()
 end
 
 function M.lookup_cache_key(kind, text, provider_name)
-	return (provider_name or opts.provider)
+	local prov = provider_name or opts.provider
+	if prov == "ollama" and opts and type(opts.ollama_model) == "string" and opts.ollama_model ~= "" then
+		prov = "ollama:" .. opts.ollama_model
+	end
+	return prov
 		.. "|"
 		.. kind
 		.. "|"

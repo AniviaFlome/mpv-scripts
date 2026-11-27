@@ -19,17 +19,27 @@ function M.init(o)
 end
 
 function M.remove_all()
-	line_ov:remove()
-	popup_ov:remove()
-	debug_ov:remove()
+	if line_ov then
+		line_ov:remove()
+	end
+	if popup_ov then
+		popup_ov:remove()
+	end
+	if debug_ov then
+		debug_ov:remove()
+	end
 end
 
 function M.remove_line()
-	line_ov:remove()
+	if line_ov then
+		line_ov:remove()
+	end
 end
 
 function M.remove_debug()
-	debug_ov:remove()
+	if debug_ov then
+		debug_ov:remove()
+	end
 end
 
 local function build_bg_content(an, x, y, bw, bh, color, alpha, bord, bord_color)
@@ -124,11 +134,17 @@ function M.build_popup_lines(res)
 end
 
 function M.hide_line_translation()
-	line_ov:remove()
+	if line_ov then
+		line_ov:remove()
+	end
 end
 
 function M.get_panel_rect()
 	return panel_rect
+end
+
+function M.reset_panel_rect()
+	panel_rect = nil
 end
 
 local function render_line_translation(translated, error_text)
@@ -138,8 +154,8 @@ local function render_line_translation(translated, error_text)
 	end
 	local pos = M.get_anchor()
 	local x, y = anchor_xy(pos, w, h)
-	local sub_font = mp.get_property("sub-font") or opts.font
-	local fs = (mp.get_property_number("sub-font-size") or 38) * (h / 720) * (opts.panel_font_scale or 1)
+	local sub_font = util.ass_sanitize_tag(mp.get_property("sub-font") or opts.font, "sans-serif")
+	local fs = math.max(8, (mp.get_property_number("sub-font-size") or 38) * (h / 720) * (opts.panel_font_scale or 1))
 	local text_c = util.parse_mpv_color(mp.get_property("sub-color"), util.ass_color(opts.color_text))
 	local bord_c = util.parse_mpv_color(mp.get_property("sub-border-color"), util.ass_color(opts.color_outline))
 	local bord_px = (mp.get_property_number("sub-border-size") or 3) * (h / 720)
@@ -249,7 +265,7 @@ local function render_popup_panel(display, header, anchor)
 			end
 		end
 		box_w = math.floor(est_max + 2 * pad_x)
-		box_h = math.floor(#display * fs * 1.2 + 2 * pad_y)
+		box_h = math.floor(#plain * fs * 1.2 + 2 * pad_y)
 	end
 	if box_w > w - 8 then
 		box_w = w - 8
@@ -300,7 +316,7 @@ local function render_popup_panel(display, header, anchor)
 	end
 
 	local base = "{\\fn"
-		.. (opts.font or "sans-serif")
+		.. util.ass_sanitize_tag(opts.font, "sans-serif")
 		.. "\\fs"
 		.. fs
 		.. "\\1c"
@@ -370,12 +386,13 @@ local function render_popup_panel(display, header, anchor)
 		end
 	end
 
+	local text_data = build_text_content(an, px, py, base .. table.concat(parts, "\\N"))
 	popup_ov.res_x = w
 	popup_ov.res_y = h
 	popup_ov.compute_bounds = true
-	popup_ov.data = build_text_content(an, px, py, base .. table.concat(parts, "\\N"))
+	popup_ov.data = text_data
 	local ok_rc, rc = pcall(popup_ov.update, popup_ov)
-	local bg_data = ""
+	popup_ov.compute_bounds = false
 	if ok_rc and rc and rc.x0 and rc.y0 and rc.x1 and rc.y1 then
 		local bg_x = math.floor(rc.x0 - pad_x)
 		local bg_w = math.ceil(rc.x1 - rc.x0 + 2 * pad_x)
@@ -386,7 +403,7 @@ local function render_popup_panel(display, header, anchor)
 				bg_x = math.floor(px - half)
 			end
 		end
-		bg_data = build_bg_content(
+		local bg_data = build_bg_content(
 			7,
 			bg_x,
 			math.floor(rc.y0 - pad_y),
@@ -397,14 +414,17 @@ local function render_popup_panel(display, header, anchor)
 			math.max(1, math.floor(fs * 0.06)),
 			"#5a5a5a"
 		)
-		popup_ov.compute_bounds = false
-		popup_ov.data = bg_data .. "\n" .. build_text_content(an, px, py, base .. table.concat(parts, "\\N"))
-		popup_ov:update()
+		popup_ov.data = bg_data .. "\n" .. text_data
+	else
+		popup_ov.data = text_data
 	end
+	popup_ov:update()
 end
 
 function M.clear_popup()
-	popup_ov:remove()
+	if popup_ov then
+		popup_ov:remove()
+	end
 	popup_paging.lines = nil
 	popup_paging.offset = 0
 	popup_paging.fixed = nil
@@ -477,7 +497,7 @@ local function render_mirror_line(layout, highlight_idx)
 	end
 	local pad = math.floor(layout.lh * 0.15)
 	local base_style = "{\\fn"
-		.. opts.mirror_font
+		.. util.ass_sanitize_tag(opts.mirror_font, "monospace")
 		.. "\\fs"
 		.. layout.font_size
 		.. "\\1c"
@@ -500,7 +520,7 @@ local function render_mirror_line(layout, highlight_idx)
 					parts[#parts + 1] = string.rep(" ", g)
 					pos_now = pos_now + g
 				end
-				local piece = wd.text
+				local piece = util.ass_escape(wd.text)
 				if wi == highlight_idx then
 					piece = hl_style .. piece .. norm_style
 				end
@@ -543,13 +563,14 @@ local function render_replica_line(layout, highlight_idx)
 	end
 	local fs = layout.font_size
 	local s = layout.style or {}
-	local scale = h / (s.playres_y or 720)
+	local pry = (type(s.playres_y) == "number" and s.playres_y > 0) and s.playres_y or 720
+	local scale = h / pry
 
 	local text_a = s.primary_a or 0
 	local bord_a = s.outline_a or 0
 	local shad_a = s.back_a or 0
 	local base = "{\\fn"
-		.. (s.font or layout.font or "sans-serif")
+		.. util.ass_sanitize_tag(s.font or layout.font, "sans-serif")
 		.. "\\fs"
 		.. string.format("%.1f", fs)
 		.. "\\1c"
@@ -630,7 +651,7 @@ local function render_replica_line(layout, highlight_idx)
 		if #parts > 0 then
 			parts[#parts + 1] = " "
 		end
-		local piece = wd.text
+		local piece = util.ass_escape(wd.text)
 		if wi == highlight_idx then
 			piece = hl .. piece .. norm
 		end
