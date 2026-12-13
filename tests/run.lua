@@ -15,12 +15,7 @@ end
 function t.eq(actual, expected, msg)
 	if actual ~= expected then
 		error(
-			string.format(
-				"%s: expected %s, got %s",
-				msg or "equality failed",
-				tostring(expected),
-				tostring(actual)
-			),
+			string.format("%s: expected %s, got %s", msg or "equality failed", tostring(expected), tostring(actual)),
 			2
 		)
 	end
@@ -46,6 +41,7 @@ local suites = {
 	"tests.test_ocr",
 	"tests.test_ui_integration",
 	"tests.test_cheatsheet_sync",
+	"tests.test_subsync",
 }
 
 for _, suite in ipairs(suites) do
