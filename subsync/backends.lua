@@ -29,6 +29,8 @@ local function expand_home(path)
 	return path
 end
 
+M.expand_home = expand_home
+
 local function file_exists(path)
 	local f = io.open(path, "r")
 	if f then
@@ -196,7 +198,7 @@ function M.build_args(engine, params, opts, probe_fn)
 		local args = { bin, input_sub, ref_path, "-o", output_sub }
 		if type(opts.suba_model) == "string" and opts.suba_model ~= "" then
 			args[#args + 1] = "-m"
-			args[#args + 1] = opts.suba_model
+			args[#args + 1] = expand_home(opts.suba_model)
 		end
 		local dur = tonumber(opts.suba_duration) or 0
 		if dur > 0 then

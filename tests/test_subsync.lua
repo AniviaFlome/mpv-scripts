@@ -516,4 +516,110 @@ return function(t)
 		os.remove(dummy_suba)
 		os.remove(ext_sub)
 	end)
+
+	t.test("subsync hardening: quick_sync ask menu, end-file cleanup, tilde expansion, font sanitize, atomic overwrite", function()
+		-- 1. backends.build_args("suba", ...) expands ~/ in suba_model
+		local env_b = mock_mp.new()
+		env_b.install()
+		local backends = dofile("subsync/backends.lua")
+		backends.clear_cache()
+		local home = os.getenv("HOME") or ""
+		if home ~= "" then
+			local args = backends.build_args("suba", {
+				mode = "audio",
+				ref_path = "/v/movie.mkv",
+				input_sub = "/v/movie.srt",
+				output_sub = "/tmp/out.srt",
+			}, {
+				suba_path = "suba",
+				suba_model = "~/models/ggml-small.bin",
+			}, function()
+				return true
+			end)
+			t.eq(args[7], home .. "/models/ggml-small.bin", "suba_model must expand ~/")
+		end
+
+		-- 2. subsync/menu.lua strips {}\r\n from opts.font instead of escaping into {\fn...}
+		local env_m = mock_mp.new()
+		env_m.install()
+		local menu_mod = dofile("subsync/menu.lua")
+		local m = menu_mod.new({ font = "sans\\serif{bad}\nname" }, {
+			get_main_items = function()
+				return { { label = "Item 1" } }
+			end,
+		})
+		m.open("main")
+		local mov = env_m.overlays[1]
+		t.ok(mov.data:find("\\fnsansserifbadname\\", 1, true) ~= nil, "font tag must strip {}\\r\\n, got: " .. mov.data)
+
+		-- 3. key_quick_sync with audio_engine="ask" opens pick_engine menu; end-file closes menu & clears pending_ask
+		local env = mock_mp.new()
+		env.opt_overrides["subsync"] = {
+			audio_engine = "ask",
+			ffmpeg_path = "~/bin/ffmpeg",
+		}
+		env.props["path"] = "/media/movie.mkv"
+		env.props["track-list"] = {
+			{ type = "sub", id = 1, ["ff-index"] = 2, selected = true, codec = "subrip", external = false },
+		}
+		env.install()
+		dofile("subsync/main.lua")
+		env.press_key("Alt+n")
+		local ov = env.overlays[1]
+		t.ok(ov ~= nil and not ov.removed, "Alt+n with audio_engine=ask must open menu")
+		t.ok(ov.data:find("Select Engine", 1, true) ~= nil, "Alt+n with audio_engine=ask must open pick_engine view")
+		env.fire_event("end-file")
+		t.ok(ov.removed, "end-file must close open menu")
+
+		-- 4. ffmpeg_path expands ~/ and temp paths include random hex suffix + atomic overwrite uses rename
+		local dummy_suba = "/tmp/subsync_atom_suba"
+		local ext_sub = "/tmp/subsync_atom_sub.srt"
+		local f1 = assert(io.open(dummy_suba, "w"))
+		f1:close()
+		local f2 = assert(io.open(ext_sub, "w"))
+		f2:write("1\n00:00:01,000 --> 00:00:02,000\nOld\n")
+		f2:close()
+
+		local orig_rename = os.rename
+		local renamed_dest = nil
+		os.rename = function(src, dst)
+			renamed_dest = { src = src, dst = dst }
+			return orig_rename(src, dst)
+		end
+
+		local env2 = mock_mp.new()
+		env2.opt_overrides["subsync"] = {
+			suba_path = dummy_suba,
+			ffmpeg_path = "~/bin/ffmpeg",
+			save_mode = "overwrite",
+		}
+		env2.props["working-directory"] = "/tmp"
+		env2.props["path"] = "subsync_atom_movie.mkv"
+		env2.props["track-list"] = {
+			{ type = "sub", id = 1, selected = true, codec = "subrip", external = true, ["external-filename"] = "subsync_atom_sub.srt" },
+		}
+		local suba_out_arg = nil
+		env2.subprocess_handler = function(tbl, is_async)
+			if not is_async then
+				return true, { status = 1, stdout = "", stderr = "" }
+			end
+			suba_out_arg = tbl.args and tbl.args[5]
+			if suba_out_arg then
+				local of = assert(io.open(suba_out_arg, "wb"))
+				of:write("1\n00:00:02,000 --> 00:00:03,000\nAtomic\n")
+				of:close()
+			end
+			return { success = true, result = { status = 0, stdout = "", stderr = "" } }
+		end
+		env2.install()
+		dofile("subsync/main.lua")
+		env2.press_key("Alt+n")
+		os.rename = orig_rename
+
+		t.ok(suba_out_arg and suba_out_arg:match("subsync_out_%d+_%d+_%x+%.srt$"), "temp path must include random hex suffix, got: " .. tostring(suba_out_arg))
+		t.ok(renamed_dest ~= nil and renamed_dest.dst == ext_sub, "in-place overwrite must atomically rename into destination")
+
+		os.remove(dummy_suba)
+		os.remove(ext_sub)
+	end)
 end

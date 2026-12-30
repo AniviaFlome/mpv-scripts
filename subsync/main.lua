@@ -78,6 +78,12 @@ local state = {
 
 local menu = nil
 
+do
+	local addr = tonumber(tostring({}):match("0x(%x+)"), 16) or 0
+	math.randomseed((os.time() + addr) % 2147483647)
+	math.random()
+end
+
 local function log_info(text)
 	if opts.verbose then
 		msg.info("[subsync] " .. text)
@@ -93,6 +99,10 @@ local function notify(text, duration)
 end
 
 local function get_temp_dir()
+	local xdg_rt = os.getenv("XDG_RUNTIME_DIR")
+	if type(xdg_rt) == "string" and xdg_rt ~= "" and xdg_rt:sub(1, 1) == "/" then
+		return xdg_rt
+	end
 	local env_tmp = os.getenv("TMPDIR") or os.getenv("TEMP") or os.getenv("TMP")
 	if env_tmp and env_tmp ~= "" then
 		return env_tmp
@@ -103,7 +113,8 @@ end
 local function make_temp_path(prefix, ext)
 	state.run_counter = state.run_counter + 1
 	local pid = (utils and utils.getpid and utils.getpid()) or 0
-	local name = string.format("%s_%d_%d.%s", prefix, pid, state.run_counter, ext)
+	local rand = string.format("%06x", math.random(0, 0xFFFFFF))
+	local name = string.format("%s_%d_%d_%s.%s", prefix, pid, state.run_counter, rand, ext)
 	local full = tracks.join_path(get_temp_dir(), name)
 	state.temp_files[#state.temp_files + 1] = full
 	return full
@@ -162,11 +173,42 @@ local function copy_file(src, dest)
 		return false, write_err
 	end
 	local ok, werr = dst_f:write(data)
-	dst_f:close()
+	local ok_c, cerr = dst_f:close()
 	if not ok then
 		return false, werr or "write failed"
 	end
+	if not ok_c then
+		return false, cerr or "close failed"
+	end
 	return true, nil
+end
+
+local function atomic_copy_file(src, dest)
+	local src_f, open_err = io.open(src, "rb")
+	if not src_f then
+		return false, open_err
+	end
+	local data = src_f:read("*a")
+	src_f:close()
+
+	local rand = string.format("%06x", math.random(0, 0xFFFFFF))
+	local tmp_dest = string.format("%s.subsync.tmp.%s", dest, rand)
+	local dst_f, write_err = io.open(tmp_dest, "wb")
+	if not dst_f then
+		return false, write_err
+	end
+	local ok, werr = dst_f:write(data)
+	local ok_c, cerr = dst_f:close()
+	if not ok or not ok_c then
+		os.remove(tmp_dest)
+		return false, werr or cerr or "write failed"
+	end
+	local ok_ren = os.rename(tmp_dest, dest)
+	if ok_ren then
+		return true, nil
+	end
+	os.remove(tmp_dest)
+	return copy_file(src, dest)
 end
 
 local function run_async(args, job, on_done)
@@ -243,8 +285,12 @@ local function start_sync(mode, ref_sub_track, override_engine)
 	end
 
 	local out_ext, converted = backends.output_extension(engine, active_sub.ext)
-	local run_id = tostring((utils and utils.getpid and utils.getpid()) or 0) .. "_" .. tostring(state.run_counter + 1)
 	state.run_counter = state.run_counter + 1
+	local run_id = tostring((utils and utils.getpid and utils.getpid()) or 0)
+		.. "_"
+		.. tostring(state.run_counter)
+		.. "_"
+		.. string.format("%06x", math.random(0, 0xFFFFFF))
 	local final_output_path =
 		tracks.resolve_output_path(video_path, active_sub, out_ext, opts.save_mode, get_temp_dir(), run_id)
 	local output_is_temp = (opts.save_mode == "temp")
@@ -304,7 +350,7 @@ local function start_sync(mode, ref_sub_track, override_engine)
 			end
 
 			if is_in_place_overwrite then
-				local ok, copy_err = copy_file(backend_output_path, final_output_path)
+				local ok, copy_err = atomic_copy_file(backend_output_path, final_output_path)
 				if not ok then
 					notify("Overwrite failed: " .. tostring(copy_err), 4)
 					return
@@ -432,7 +478,8 @@ local function start_sync(mode, ref_sub_track, override_engine)
 	if #extract_jobs == 0 then
 		run_backend(input_sub_path, ref_path)
 	else
-		local args = tracks.build_multi_extract_args(opts.ffmpeg_path, video_path, extract_jobs)
+		local ffmpeg_bin = backends.expand_home(opts.ffmpeg_path)
+		local args = tracks.build_multi_extract_args(ffmpeg_bin, video_path, extract_jobs)
 		run_async(args, job, function(success, result, err)
 			if not success or type(result) ~= "table" or result.status ~= 0 then
 				finish_job()
@@ -453,7 +500,7 @@ local function save_synced_sub()
 		return
 	end
 	local dest = tracks.beside_save_path(state.last_synced.video_path, state.last_synced.ext)
-	local ok, err = copy_file(state.last_synced.path, dest)
+	local ok, err = atomic_copy_file(state.last_synced.path, dest)
 	if not ok then
 		notify("Save failed: " .. tostring(err))
 		return
@@ -677,6 +724,11 @@ bind_key(opts.key_menu, "subsync-menu", function()
 	menu.open("main")
 end)
 bind_key(opts.key_quick_sync, "subsync-quick", function()
+	if opts.audio_engine == "ask" then
+		state.pending_ask = { mode = "audio", ref_sub_track = nil }
+		menu.open("pick_engine")
+		return
+	end
 	start_sync("audio", nil)
 end)
 bind_key(opts.key_cancel, "subsync-cancel", cancel_sync)
@@ -684,6 +736,10 @@ bind_key(opts.key_cancel, "subsync-cancel", cancel_sync)
 mp.register_event("end-file", function()
 	if state.active_job then
 		cancel_sync(true)
+	end
+	state.pending_ask = nil
+	if menu then
+		menu.close()
 	end
 	state.last_synced = nil
 	state.revert_info = nil

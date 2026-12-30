@@ -14,6 +14,17 @@ local function ass_escape(s)
 	return s
 end
 
+local function ass_sanitize_tag(s, fallback)
+	if type(s) ~= "string" then
+		return fallback or ""
+	end
+	local clean = s:gsub("[{}\\\r\n]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if clean == "" then
+		return fallback or ""
+	end
+	return clean
+end
+
 local function hex_to_ass_bgr(hex, fallback)
 	if type(hex) == "string" then
 		local r, g, b = hex:match("^#?(%x%x)(%x%x)(%x%x)$")
@@ -80,7 +91,7 @@ function M.new(opts, callbacks)
 		local pos_y = tonumber(opts.pos_y) or 50
 		local rect_w = math.max(200, tonumber(opts.rect_width) or 420)
 		local rect_h = math.max(28, tonumber(opts.rect_height) or 40)
-		local font = ass_escape(opts.font or "sans-serif")
+		local font = ass_sanitize_tag(opts.font, "sans-serif")
 		local fs = math.max(12, tonumber(opts.font_size) or 22)
 		local pad_x = 12
 		local pad_y = math.max(4, math.floor((rect_h - fs) / 2))
