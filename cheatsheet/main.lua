@@ -23,7 +23,6 @@ local current_cat_idx = 1
 local current_scroll_idx = 1
 local search_query = ""
 local search_mode = false
-local search_capturing = false
 
 local function utf8_len(s)
     if type(s) ~= "string" then return 0 end
@@ -162,6 +161,9 @@ local function get_visible_items()
     local items = grouped[cat] or {}
     local mkl = max_key_lens[cat] or 10
 
+    if search_mode then
+        return items, "Search: " .. search_query, mkl
+    end
     return items, cat, mkl
 end
 
@@ -174,7 +176,7 @@ local function draw_menu()
     local success, err = xpcall(function()
         local ass = {}
 
-        local safe_font = type(opts.font) == "string" and opts.font:gsub("[{}\\]", "") or "monospace"
+        local safe_font = type(opts.font) == "string" and opts.font:gsub("[{}\\\r\n]", "") or "monospace"
         if safe_font == "" then safe_font = "monospace" end
         local style = string.format(
             "{\\an7\\pos(10,10)\\bord1\\shad1\\xshad0\\yshad1"
@@ -323,7 +325,6 @@ local function unbind_menu_keys()
 end
 
 local function unbind_search_keys()
-    search_capturing = false
     for _, name in ipairs(SEARCH_BINDINGS) do
         mp.remove_key_binding(name)
     end
@@ -407,7 +408,6 @@ local function start_search()
     -- Unbind menu letter/nav keys while capturing search text so typing
     -- q/j/k/h/l/+/-/= does not trigger menu actions instead of entering text.
     unbind_menu_keys()
-    search_capturing = true
     mp.add_forced_key_binding("any_unicode", "cheatsheet-search-input", handle_search_input, { complex = true })
     mp.add_forced_key_binding("BS", "cheatsheet-search-bs", search_backspace, { repeatable = true })
     mp.add_forced_key_binding("DEL", "cheatsheet-search-del", search_backspace, { repeatable = true })

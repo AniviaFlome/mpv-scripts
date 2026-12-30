@@ -49,8 +49,22 @@ return function(t)
 
 		-- Pressing '/' then immediate ENTER on empty query must exit search cleanly
 		env.press_key("/")
+		t.ok(ov.data:find("Search: ", 1, true) ~= nil, "pressing '/' must immediately display 'Search: ', got: " .. ov.data)
 		env.press_key("ENTER")
 		t.ok(ov.data:find("[3/3]", 1, true) ~= nil, "empty ENTER must return to normal section header, got: " .. ov.data)
+	end)
+
+	t.test("cheatsheet strips CR/LF and braces from opts.font", function()
+		local env = mock_mp.new()
+		env.opt_overrides["cheatsheet"] = { font = "JetBrains\\Mono{x}\r\n" }
+		env.props["input-bindings"] = {
+			{ key = "q", cmd = "quit", comment = "Quit player" },
+		}
+		env.install()
+		dofile("cheatsheet/main.lua")
+		env.press_key("?")
+		local ov = env.overlays[1]
+		t.ok(ov.data:find("\\fnJetBrainsMonox\\fs", 1, true) ~= nil, "font tag must strip {}\\r\\n, got: " .. ov.data)
 	end)
 
 	-- BUG-027: subtitle-sync skips empty keybind options and computes accurate delta
