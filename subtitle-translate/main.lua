@@ -9,25 +9,27 @@ local layout = require("layout")
 local render = require("render")
 local timeline = require("timeline")
 local menu = require("menu")
+local mode_gui = require("mode_gui")
 local search = require("search")
 local translate = require("translate")
 local ocr = require("ocr")
 
 local opts = {
 	-- keys, all rebindable, empty unbinds
-	key_cycle_mode = "Alt+t",
-	key_show_translation = "Ctrl+y",
-	key_settings_menu = "Alt+m",
-	key_dict_box = "Alt+k",
-	key_translate_box = "Alt+K",
+	key_mode_menu = "Ctrl+t",
+	key_cycle_mode = "",
+	key_show_translation = "Ctrl+r",
+	key_settings_menu = "Ctrl+p",
+	key_dict_box = "Ctrl+d",
+	key_translate_box = "Ctrl+g",
 	key_search_word = "", -- deprecated alias of key_dict_box
-	key_ocr = "Alt+y",
-	key_ocr_auto = "Alt+Y",
+	key_ocr = "Ctrl+o",
+	key_ocr_auto = "Ctrl+O",
 
 	-- translation
 	mode_on_start = "off", -- off / dict / ondemand / always / ocr
 	provider = "mymemory", -- mymemory / google / duckduckgo / lingva / libretranslate / deepl / yandex / ollama
-	word_provider = "cambridge", -- tureng / cambridge / wiktionary / reverso
+	word_provider = "cambridge", -- tureng / cambridge / wiktionary / reverso / ollama
 	lang_from = "en",
 	lang_to = "tr",
 
@@ -126,6 +128,7 @@ local opts = {
 	ollama_keep_alive = "10m",
 	ollama_prompt = "",
 	ollama_api_key = "",
+	ollama_think = false,
 
 	-- baidu ocr credentials: cloud account and app keys
 	baiduocr_api_key = "",
@@ -173,7 +176,7 @@ for key, path_opt in pairs(SECRET_PATHS) do
 end
 
 -- deprecated alias: key_search_word -> key_dict_box
-if opts.key_search_word ~= "" and opts.key_dict_box == "Alt+k" then
+if opts.key_search_word ~= "" and opts.key_dict_box == "Ctrl+d" then
 	opts.key_dict_box = opts.key_search_word
 end
 
@@ -232,6 +235,40 @@ local saved_sub_props = nil
 
 -- generic backend error text
 local BACKEND_ERROR = "translation backend not working"
+
+local function format_provider_error(err)
+	if type(err) ~= "string" then
+		return BACKEND_ERROR
+	end
+	local msg = util.trim(err:gsub("[\r\n\t]+", " "):gsub("%s+", " "))
+	if msg == "" then
+		return BACKEND_ERROR
+	end
+	local lower = msg:lower()
+	if
+		lower:find("failed to connect", 1, true)
+		or lower:find("connection refused", 1, true)
+		or lower:find("could not connect", 1, true)
+	then
+		if opts.provider == "ollama" then
+			return "ollama: cannot connect to " .. tostring(opts.ollama_url or "http://127.0.0.1:11434")
+		end
+		return tostring(opts.provider) .. ": cannot connect"
+	end
+	if util.utf8_len(msg) > 90 then
+		return util.utf8_sub(msg, 89) .. "…"
+	end
+	return msg
+end
+
+local pending_timer = nil
+
+local function clear_pending_timer()
+	if pending_timer then
+		pending_timer:kill()
+		pending_timer = nil
+	end
+end
 
 local function log(text)
 	util.log(text)
@@ -474,6 +511,7 @@ local show_word_popup
 local present_lookup
 local render_panel
 local trbox = nil
+local open_mode_menu
 local open_search_menu
 local open_search_box
 local open_translate_box
@@ -584,7 +622,7 @@ present_lookup = function(source, res, err, word, rect, mx, my, fixed)
 		if opts.verbose then
 			log("lookup failed: " .. tostring(err))
 		end
-		lines = { { text = "(" .. BACKEND_ERROR .. ")", kind = "dim" } }
+		lines = { { text = "(" .. format_provider_error(err) .. ")", kind = "dim" } }
 	end
 	local dictionary_name = source:sub(1, 1):upper() .. source:sub(2)
 	local header = dictionary_name .. " — " .. word
@@ -684,7 +722,7 @@ local function lookup_sentence_box(text)
 			if opts.verbose then
 				log("lookup failed: " .. tostring(err))
 			end
-			err = BACKEND_ERROR
+			err = format_provider_error(err)
 		end
 		local translated = type(res) == "string" and res or (type(res) == "table" and res.main)
 		trbox = { input = text, translated = translated, error = err }
@@ -938,12 +976,27 @@ render_panel = function()
 	render.show_line_translation(line_ui.translated, line_ui.error)
 end
 
+local function schedule_pending_indicator(seq, text, is_ocr)
+	clear_pending_timer()
+	pending_timer = mp.add_timeout(0.25, function()
+		pending_timer = nil
+		if trbox or not line_ui.pending or line_ui.seq ~= seq or line_ui.text ~= text then
+			return
+		end
+		if is_ocr or panel_should_show(text) then
+			line_ui.shown = true
+			line_ui.rendered_key = "__pending__"
+			render.show_line_translation(nil, "translating…")
+		end
+	end)
+end
+
 local function apply_line_result(res, err)
 	if err then
 		if opts.verbose then
 			log("lookup failed: " .. tostring(err))
 		end
-		line_ui.error = BACKEND_ERROR
+		line_ui.error = format_provider_error(err)
 		return
 	end
 	local translated = nil
@@ -963,6 +1016,7 @@ end
 local function update_line_translation()
 	local raw = current_sub()
 	if not raw then
+		clear_pending_timer()
 		line_ui.text = nil
 		render_panel()
 		return
@@ -970,6 +1024,15 @@ local function update_line_translation()
 	local display = util.trim(raw)
 	-- strip ASS codes for translator/cache
 	local text = util.normalize_sub(util.clean_subtitle_text(raw))
+	if text == "" then
+		clear_pending_timer()
+		line_ui.text = nil
+		line_ui.translated = nil
+		line_ui.error = nil
+		line_ui.pending = false
+		render_panel()
+		return
+	end
 	if line_ui.text == text and (line_ui.pending or line_ui.translated ~= nil or line_ui.error ~= nil) then
 		-- same line: skip fetch, recheck visibility
 		render_panel()
@@ -981,6 +1044,7 @@ local function update_line_translation()
 	line_ui.translated = nil
 	line_ui.error = nil
 	if timeline.quota_active() then
+		clear_pending_timer()
 		line_ui.pending = false
 		line_ui.error = paused_error()
 		render_panel()
@@ -989,10 +1053,12 @@ local function update_line_translation()
 	line_ui.pending = true
 	line_ui.seq = line_ui.seq + 1
 	local seq = line_ui.seq
+	schedule_pending_indicator(seq, text, false)
 	providers.lookup("sentence", text, function(res, err)
 		if seq ~= line_ui.seq or line_ui.text ~= text then
 			return
 		end
+		clear_pending_timer()
 		line_ui.pending = false
 		if err then
 			timeline.report_quota(err)
@@ -1033,6 +1099,7 @@ local auto_ocr_state = {
 }
 
 local function clear_ocr_panel()
+	clear_pending_timer()
 	line_ui.seq = line_ui.seq + 1
 	line_ui.text = nil
 	line_ui.display = nil
@@ -1102,6 +1169,7 @@ local function translate_ocr_text(text, backend, persist)
 	line_ui.pending = true
 	line_ui.seq = line_ui.seq + 1
 	local seq = line_ui.seq
+	schedule_pending_indicator(seq, text, true)
 	if opts.verbose then
 		log("ocr: translating (" .. tostring(backend or opts.ocr_backend) .. "): " .. util.utf8_sub(text, 80))
 	end
@@ -1109,6 +1177,7 @@ local function translate_ocr_text(text, backend, persist)
 		if seq ~= line_ui.seq or line_ui.text ~= text then
 			return
 		end
+		clear_pending_timer()
 		line_ui.pending = false
 		if err then
 			timeline.report_quota(err)
@@ -1387,6 +1456,7 @@ local function apply_state(new_state, quiet)
 	providers.cancel_requests()
 	ocr.cancel()
 	stop_auto_ocr()
+	clear_pending_timer()
 	if ocr_hide_timer then
 		ocr_hide_timer:kill()
 		ocr_hide_timer = nil
@@ -1404,6 +1474,7 @@ local function apply_state(new_state, quiet)
 	hover.layout = nil
 	hover.idx = nil
 	hover.seq = hover.seq + 1
+	mode_gui.close()
 	search.close()
 	translate.close()
 	search.disarm()
@@ -1468,7 +1539,12 @@ local function manual_show()
 		return
 	end
 	if state == "ondemand" then
-		line_ui.pinned_line = util.normalize_sub(util.clean_subtitle_text(raw))
+		local text = util.normalize_sub(util.clean_subtitle_text(raw))
+		if text == "" then
+			notify("no subtitle is currently displayed")
+			return
+		end
+		line_ui.pinned_line = text
 		update_line_translation()
 		render_panel()
 	end
@@ -1483,6 +1559,133 @@ local function on_sub_change(_name, text)
 	end
 end
 
+local function retranslate_current()
+	local prev_ocr_text = (state == "ocr" and line_ui.ocr) and line_ui.text or nil
+	clear_pending_timer()
+	providers.cancel_requests()
+	line_ui.seq = line_ui.seq + 1
+	line_ui.text = nil
+	line_ui.translated = nil
+	line_ui.error = nil
+	line_ui.pending = false
+	line_ui.rendered_key = nil
+	hover.idx = nil
+	hover.seq = hover.seq + 1
+	render.clear_popup()
+	if state == "always" or state == "ondemand" then
+		update_line_translation()
+	elseif state == "ocr" and prev_ocr_text and prev_ocr_text ~= "" then
+		translate_ocr_text(prev_ocr_text, opts.ocr_backend, true)
+	end
+	timeline.kick_prefetch()
+end
+
+local function swap_languages()
+	if opts.lang_from == "auto" then
+		notify("cannot swap languages when lang_from is auto")
+		return false
+	end
+	opts.lang_from, opts.lang_to = opts.lang_to, opts.lang_from
+	notify(opts.lang_from .. " → " .. opts.lang_to)
+	retranslate_current()
+	mode_gui.refresh()
+	return true
+end
+
+local function retry_translation()
+	local text = line_ui.text
+	local is_ocr = line_ui.ocr == true
+	if not text or text == "" then
+		local raw = current_sub()
+		if raw then
+			text = util.normalize_sub(util.clean_subtitle_text(raw))
+		end
+	end
+	if not text or text == "" then
+		notify("no subtitle to retry")
+		return
+	end
+	cache.purge("sentence", text)
+	if timeline.quota_active() then
+		notify(paused_error())
+		return
+	end
+	clear_pending_timer()
+	line_ui.text = text
+	line_ui.ocr = is_ocr
+	line_ui.translated = nil
+	line_ui.error = nil
+	line_ui.pending = true
+	line_ui.rendered_key = nil
+	line_ui.seq = line_ui.seq + 1
+	local seq = line_ui.seq
+	if state == "ondemand" then
+		line_ui.pinned_line = text
+	end
+	schedule_pending_indicator(seq, text, is_ocr or state == "ondemand")
+	providers.lookup("sentence", text, function(res, err)
+		if seq ~= line_ui.seq or line_ui.text ~= text then
+			return
+		end
+		clear_pending_timer()
+		line_ui.pending = false
+		if err then
+			timeline.report_quota(err)
+		end
+		apply_line_result(res, err)
+		if is_ocr then
+			render_ocr_panel()
+		else
+			render_panel()
+		end
+	end, { bypass_cache = true })
+end
+
+local function clear_cache_action()
+	cache.clear()
+	notify("translation cache cleared")
+end
+
+local function run_clipboard_cmd(cmd_list, idx, text)
+	local args = cmd_list[idx]
+	if not args then
+		notify("clipboard tool not found (install wl-copy, xclip, or xsel)")
+		return
+	end
+	mp.command_native_async({
+		name = "subprocess",
+		args = args,
+		stdin_data = text,
+		capture_stdout = true,
+		capture_stderr = true,
+		playback_only = false,
+	}, function(success, result)
+		if success and result and result.status == 0 then
+			notify("copied translation to clipboard")
+		elseif idx < #cmd_list then
+			run_clipboard_cmd(cmd_list, idx + 1, text)
+		else
+			notify("failed to copy translation to clipboard")
+		end
+	end)
+end
+
+local function copy_translation()
+	local text = (trbox and trbox.translated) or line_ui.translated
+	if type(text) ~= "string" or text == "" then
+		notify("no translation to copy")
+		return
+	end
+	local cmds
+	local wayland = os.getenv("WAYLAND_DISPLAY")
+	if type(wayland) == "string" and wayland ~= "" then
+		cmds = { { "wl-copy" }, { "xclip", "-selection", "clipboard" }, { "xsel", "--clipboard", "--input" } }
+	else
+		cmds = { { "xclip", "-selection", "clipboard" }, { "xsel", "--clipboard", "--input" }, { "wl-copy" } }
+	end
+	run_clipboard_cmd(cmds, 1, text)
+end
+
 mp.register_script_message("cycle-mode", cycle_mode)
 mp.register_script_message("set-mode", function(name)
 	set_mode_from_name(name)
@@ -1491,6 +1694,10 @@ mp.register_script_message("show-translation", manual_show)
 mp.register_script_message("ocr-now", ocr_now)
 mp.register_script_message("ocr-check", ocr_check)
 mp.register_script_message("toggle-ocr-mode", toggle_ocr_mode)
+mp.register_script_message("swap-languages", swap_languages)
+mp.register_script_message("retry-translation", retry_translation)
+mp.register_script_message("clear-cache", clear_cache_action)
+mp.register_script_message("copy-translation", copy_translation)
 
 -- forced: stale twin (HM-bundled copy) binds same keys normally; forced wins
 -- so worktree owns keys; empty opt still unbinds
@@ -1516,25 +1723,7 @@ bind_action(opts.key_ocr_auto, "toggle_ocr_mode", toggle_ocr_mode)
 
 menu.init(opts, {
 	notify = notify,
-	retranslate = function()
-		local prev_ocr_text = (state == "ocr" and line_ui.ocr) and line_ui.text or nil
-		providers.cancel_requests()
-		line_ui.seq = line_ui.seq + 1
-		line_ui.text = nil
-		line_ui.translated = nil
-		line_ui.error = nil
-		line_ui.pending = false
-		line_ui.rendered_key = nil
-		hover.idx = nil
-		hover.seq = hover.seq + 1
-		render.clear_popup()
-		if state == "always" or state == "ondemand" then
-			update_line_translation()
-		elseif state == "ocr" and prev_ocr_text and prev_ocr_text ~= "" then
-			translate_ocr_text(prev_ocr_text, opts.ocr_backend, true)
-		end
-		timeline.kick_prefetch()
-	end,
+	retranslate = retranslate_current,
 	refresh_panel = function()
 		render.reset_panel_rect()
 		line_ui.rendered_key = nil
@@ -1549,6 +1738,8 @@ menu.init(opts, {
 		return state == "ocr"
 	end,
 	toggle_ocr_mode = toggle_ocr_mode,
+	swap_languages = swap_languages,
+	clear_cache = clear_cache_action,
 	list_ollama_models = providers.list_ollama_models,
 	rebuild_hover = function()
 		hover.sub = nil
@@ -1641,13 +1832,22 @@ local function base_key(binding)
 	return nil
 end
 
+open_mode_menu = function()
+	menu.close()
+	search.close()
+	translate.close()
+	mode_gui.open()
+end
+
 open_search_menu = function()
+	mode_gui.close()
 	search.close()
 	translate.close()
 	menu.open()
 end
 
 open_search_box = function()
+	mode_gui.close()
 	menu.close()
 	translate.close()
 	render.clear_popup()
@@ -1658,6 +1858,7 @@ open_search_box = function()
 end
 
 open_translate_box = function()
+	mode_gui.close()
 	menu.close()
 	search.close()
 	if trbox then
@@ -1669,9 +1870,28 @@ open_translate_box = function()
 	end)
 end
 
+mode_gui.init(opts, {
+	get_state = function()
+		return state
+	end,
+	set_mode = function(name)
+		set_mode_from_name(name)
+	end,
+	swap_languages = swap_languages,
+	retry_translation = retry_translation,
+	copy_translation = copy_translation,
+	open_settings = open_search_menu,
+	open_search = open_search_box,
+	open_translate = open_translate_box,
+	ocr_now = ocr_now,
+	notify = notify,
+})
+
+bind_action(opts.key_mode_menu, "open_mode_menu", open_mode_menu)
 bind_action(opts.key_settings_menu, "open_settings", open_search_menu)
 bind_action(opts.key_dict_box, "open_search", open_search_box)
 bind_action(opts.key_translate_box, "open_translate", open_translate_box)
+mp.register_script_message("open-mode-menu", open_mode_menu)
 mp.register_script_message("open-settings", open_search_menu)
 mp.register_script_message("open-search", open_search_box)
 mp.register_script_message("open-translate", open_translate_box)
@@ -1745,6 +1965,8 @@ mp.add_periodic_timer(0.05, on_tick)
 mp.register_event("shutdown", function()
 	providers.cancel_requests()
 	stop_auto_ocr()
+	clear_pending_timer()
+	mode_gui.close()
 	ocr.shutdown()
 	if ocr_hide_timer then
 		ocr_hide_timer:kill()
@@ -1758,7 +1980,7 @@ mp.register_event("shutdown", function()
 	render.clear_popup()
 end)
 
-local VERSION = "0.15.2"
+local VERSION = "0.16.0"
 
 log("subtitle-translate v" .. VERSION)
 log(
@@ -1770,7 +1992,9 @@ log(
 		.. opts.lang_from
 		.. "->"
 		.. opts.lang_to
-		.. ", keys: cycle="
+		.. ", keys: mode_menu="
+		.. opts.key_mode_menu
+		.. " cycle="
 		.. opts.key_cycle_mode
 		.. " show="
 		.. opts.key_show_translation

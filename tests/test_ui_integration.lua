@@ -282,4 +282,168 @@ return function(t)
 		env.mp.set_property("sub-start", nil)
 		t.eq(line_ov.removed, true, "clearing bitmap sub-start must hide translation panel")
 	end)
+
+	t.test("mode_gui opens via Ctrl+t, switches modes directly with 1-5, swaps languages, and handles clicks", function()
+		local env, mod = load_main({ mode_on_start = "off", lang_from = "en", lang_to = "tr" })
+		t.eq(env.bindings["open_mode_menu"].key, "Ctrl+t")
+		t.eq(env.bindings["open_search"].key, "Ctrl+d")
+		t.eq(env.bindings["open_translate"].key, "Ctrl+g")
+		t.eq(env.bindings["ocr_now"].key, "Ctrl+o")
+		t.eq(env.bindings["toggle_ocr_mode"].key, "Ctrl+O")
+		t.eq(env.bindings["open_settings"].key, "Ctrl+p")
+		t.eq(env.bindings["show_translation"].key, "Ctrl+r")
+		t.eq(env.bindings["cycle_mode"], nil, "legacy cycle_mode should be unbound by default")
+
+		-- Open mode_gui
+		env.messages["open-mode-menu"]()
+		t.ok(env.bindings["st_modegui_esc"] ~= nil, "mode_gui should be open")
+		local gui_ov = env.overlays[#env.overlays]
+		t.ok(gui_ov.data:find("Subtitle Translate", 1, true) ~= nil)
+		t.ok(gui_ov.data:find("Always-On Panel", 1, true) ~= nil)
+
+		-- Press '4' to jump directly to always mode and close GUI
+		env.press_key("4")
+		t.eq(mod.get_state(), "always")
+		t.eq(env.bindings["st_modegui_esc"], nil, "selecting a mode must close mode_gui")
+
+		-- Reopen and press 's' to swap languages (stays open)
+		env.messages["open-mode-menu"]()
+		env.press_key("s")
+		t.eq(mod.opts.lang_from, "tr")
+		t.eq(mod.opts.lang_to, "en")
+		t.ok(env.bindings["st_modegui_esc"] ~= nil, "swap languages keeps mode_gui open")
+
+		-- Refuse swap when lang_from is auto
+		mod.opts.lang_from = "auto"
+		env.press_key("s")
+		t.eq(mod.opts.lang_from, "auto")
+
+		-- Clicking outside box closes mode_gui
+		env.props["mouse-pos"] = { x = 10, y = 10 }
+		env.press_key("MBTN_LEFT")
+		t.eq(env.bindings["st_modegui_esc"], nil, "clicking outside mode_gui closes it")
+
+		-- Opening search box closes mode_gui
+		env.messages["open-mode-menu"]()
+		t.ok(env.bindings["st_modegui_esc"] ~= nil)
+		env.messages["open-search"]()
+		t.eq(env.bindings["st_modegui_esc"], nil, "open_search_box must close mode_gui")
+	end)
+
+	t.test("actionable errors, delayed loading indicator, retry/clear/copy, and auto ollama picker", function()
+		local env, mod = load_main({ mode_on_start = "always", provider = "ollama", ollama_model = "" })
+		-- Missing ollama_model surfaces actionable message instead of generic BACKEND_ERROR
+		env.mp.set_property("sub-text", "Hello there")
+		local line_ov = env.overlays[1]
+		t.ok(line_ov.data:find("ollama needs a model", 1, true) ~= nil, "must show real provider error, got: " .. tostring(line_ov.data))
+
+		-- Delayed loading indicator appears after 250ms while request is pending
+		mod.opts.ollama_model = "gemma3:4b"
+		local pending_cb = nil
+		env.subprocess_handler = function(tbl, is_async, cb)
+			if tbl.args and tbl.args[1] == "curl" then
+				pending_cb = cb
+				return nil
+			end
+			if cb then
+				cb(true, { status = 0, stdout = "" })
+			end
+			return true, { status = 0, stdout = "" }
+		end
+		env.mp.set_property("sub-text", "Slow line")
+		t.ok(not line_ov.data:find("translating", 1, true), "loading indicator must not flash immediately")
+		env.advance(0.3)
+		t.ok(line_ov.data:find("translating", 1, true) ~= nil, "loading indicator must appear after 250ms")
+		pending_cb(true, { status = 0, stdout = '{"message":{"content":"Yavas satir"}}' })
+		t.ok(line_ov.data:find("Yavas satir", 1, true) ~= nil, "translation replaces loading indicator")
+
+		-- copy-translation passes text via stdin_data (no shell interpolation)
+		local copy_req = nil
+		env.subprocess_handler = function(tbl, is_async, cb)
+			copy_req = tbl
+			if cb then
+				cb(true, { status = 0, stdout = "" })
+			end
+			return true, { status = 0, stdout = "" }
+		end
+		env.messages["copy-translation"]()
+		t.ok(copy_req ~= nil and copy_req.stdin_data == "Yavas satir", "copy-translation must pipe text via stdin_data")
+
+		-- retry-translation bypasses cache and re-queries provider
+		local curl_calls = 0
+		env.subprocess_handler = function(tbl, is_async, cb)
+			if tbl.args and tbl.args[1] == "curl" then
+				curl_calls = curl_calls + 1
+				cb(true, { status = 0, stdout = '{"message":{"content":"Yeni ceviri"}}' })
+			end
+			return nil
+		end
+		env.messages["retry-translation"]()
+		t.eq(curl_calls, 1, "retry-translation must bypass cache")
+		t.ok(line_ov.data:find("Yeni ceviri", 1, true) ~= nil)
+
+		-- clear-cache clears cached entries and notifies
+		env.messages["clear-cache"]()
+		local last_osd = env.osd_messages[#env.osd_messages]
+		t.ok(last_osd and last_osd.text:find("cache cleared", 1, true) ~= nil)
+
+		-- menu auto-opens ollama model picker when selecting ollama with empty ollama_model
+		mod.opts.provider = "mymemory"
+		mod.opts.ollama_model = ""
+		env.subprocess_handler = function(tbl, is_async, cb)
+			cb(true, { status = 0, stdout = '{"models":[{"name":"gemma3:4b"}]}' })
+			return nil
+		end
+		env.messages["open-settings"]()
+		env.input_calls[#env.input_calls].cfg.submit(1) -- Sentence provider
+		local prov_cfg = env.input_calls[#env.input_calls].cfg
+		local ollama_idx = nil
+		for i, name in ipairs(prov_cfg.items) do
+			if name == "ollama" then
+				ollama_idx = i
+				break
+			end
+		end
+		t.ok(ollama_idx ~= nil)
+		prov_cfg.submit(ollama_idx)
+		local model_prompt = env.input_calls[#env.input_calls].cfg.prompt
+		t.eq(model_prompt, "Ollama model:", "selecting ollama without model must auto-open model picker")
+	end)
+
+	t.test("main skips empty ASS-tag-only subtitles and mode_gui preserves rebound key_mode_menu toggle", function()
+		local env, mod = load_main({ mode_on_start = "always", key_mode_menu = "m" })
+		local curl_calls = 0
+		env.subprocess_handler = function(tbl, is_async, cb)
+			if tbl.args and tbl.args[1] == "curl" then
+				curl_calls = curl_calls + 1
+			end
+			if cb then
+				cb(true, { status = 0, stdout = "" })
+			end
+			return true, { status = 0, stdout = "" }
+		end
+		env.mp.set_property("sub-text", "{\\an8}   ")
+		t.eq(curl_calls, 0, "ASS-tag-only subtitle must not call translation provider")
+
+		-- Rebound key_mode_menu="m" must close mode_gui instead of opening settings menu
+		env.messages["open-mode-menu"]()
+		t.ok(env.bindings["st_modegui_esc"] ~= nil, "mode_gui should be open")
+		local selects_before = 0
+		for _, c in ipairs(env.input_calls) do
+			if c.kind == "select" then
+				selects_before = selects_before + 1
+			end
+		end
+		local fired = env.press_key("m")
+		t.eq(fired, "st_modegui_toggle", "LIFO forced dispatch must invoke st_modegui_toggle over open_mode_menu")
+		t.eq(env.bindings["st_modegui_esc"], nil, "rebound key_mode_menu='m' must close mode_gui")
+		t.eq(env.bindings["st_modegui_key_m"], nil, "rebound key_mode_menu='m' must not register settings shortcut")
+		local selects_after = 0
+		for _, c in ipairs(env.input_calls) do
+			if c.kind == "select" then
+				selects_after = selects_after + 1
+			end
+		end
+		t.eq(selects_after, selects_before, "rebound key_mode_menu='m' must not open settings menu")
+	end)
 end

@@ -9,7 +9,7 @@ local actions = {}
 local input = nil
 
 local PROVIDERS = { "mymemory", "google", "duckduckgo", "lingva", "libretranslate", "deepl", "yandex", "ollama" }
-local WORD_PROVIDERS = { "tureng", "cambridge", "wiktionary", "reverso" }
+local WORD_PROVIDERS = { "tureng", "cambridge", "wiktionary", "reverso", "ollama" }
 local LANGS_FROM = { "en", "tr", "de", "fr", "es", "it", "ru", "ja", "zh", "ar", "auto" }
 local LANGS_TO = { "en", "tr", "de", "fr", "es", "it", "ru", "ja", "zh", "ar" }
 local POSITIONS = { "top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right" }
@@ -150,12 +150,20 @@ local function open_section(id)
 	if id == 1 then
 		open_choice("Sentence provider:", PROVIDERS, opts.provider, function(pick)
 			apply("provider", pick, "retranslate")
-			M.open()
+			if pick == "ollama" and util.trim(opts.ollama_model or "") == "" then
+				open_ollama_model()
+			else
+				M.open()
+			end
 		end)
 	elseif id == 2 then
 		open_choice("Dictionary provider:", WORD_PROVIDERS, opts.word_provider, function(pick)
 			apply("word_provider", pick, "rebuild_hover")
-			M.open()
+			if pick == "ollama" and util.trim(opts.ollama_model or "") == "" then
+				open_ollama_model()
+			else
+				M.open()
+			end
 		end)
 	elseif id == 3 then
 		open_lang("Source language:", "lang_from", LANGS_FROM)
@@ -189,6 +197,18 @@ local function open_section(id)
 		M.open()
 	elseif id == 12 then
 		open_ollama_model()
+	elseif id == 13 then
+		if actions.swap_languages then
+			actions.swap_languages()
+		end
+		M.open()
+	elseif id == 14 then
+		toggle_bool("ollama_think", nil)
+	elseif id == 15 then
+		if actions.clear_cache then
+			actions.clear_cache()
+		end
+		M.open()
 	else
 		M.open()
 	end
@@ -220,6 +240,9 @@ local function root_items()
 		"OCR enabled: " .. bool_label(opts.ocr_enabled),
 		"Auto-OCR mode: " .. bool_label(actions.is_ocr_mode and actions.is_ocr_mode() or false),
 		"Ollama model: " .. ollama_model_status(),
+		"Swap languages: " .. tostring(opts.lang_from) .. " ↔ " .. tostring(opts.lang_to),
+		"Ollama thinking: " .. bool_label(opts.ollama_think == true),
+		"Clear translation cache",
 	}
 end
 

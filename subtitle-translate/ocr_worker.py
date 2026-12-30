@@ -355,6 +355,10 @@ def _make_handler(manager, touch_fn, shutdown_fn):
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            try:
                 if length <= 0 or length > 1024 * 1024:
                     self._send_json(400, {"ok": False, "error": "invalid request size"})
                     return
@@ -446,7 +450,7 @@ def main():
     parent_pid = args.parent_pid if args.parent_pid > 0 else os.getppid()
     idle_timeout = max(0.0, float(args.idle_timeout))
 
-    if os.path.exists(sock_path):
+    if os.path.lexists(sock_path):
         try:
             os.unlink(sock_path)
         except OSError:

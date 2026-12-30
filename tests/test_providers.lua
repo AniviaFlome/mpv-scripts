@@ -25,6 +25,7 @@ return function(t)
 			ollama_keep_alive = "10m",
 			ollama_prompt = "",
 			ollama_api_key = "",
+			ollama_think = false,
 			disk_cache = false,
 			cache_max_entries = 100,
 			verbose = false,
@@ -232,5 +233,129 @@ return function(t)
 			models = list
 		end)
 		t.ok(type(models) == "table" and #models == 2 and models[1] == "translategemma:4b" and models[2] == "gemma3:4b")
+	end)
+
+	t.test("providers.ollama supports think:false toggle, word dictionary mode, and live/bypass flags", function()
+		local env, opts, providers, cache = setup({
+			provider = "ollama",
+			word_provider = "ollama",
+			ollama_model = "qwen3:4b",
+			ollama_think = false,
+			lang_from = "en",
+			lang_to = "tr",
+		})
+		local seen_bodies = {}
+		env.subprocess_handler = function(tbl, is_async, cb)
+			seen_bodies[#seen_bodies + 1] = tbl.stdin_data or ""
+			if cb then
+				cb(true, {
+					success = true,
+					status = 0,
+					stdout = '{"message":{"role":"assistant","content":"<think>hmm</think>noun: kedi\\nverb: kedilemek"}}',
+				})
+			end
+			return {
+				success = true,
+				result = {
+					status = 0,
+					stdout = '{"message":{"role":"assistant","content":"<think>hmm</think>noun: kedi\\nverb: kedilemek"}}',
+				},
+			}
+		end
+
+		-- think=false sends "think":false
+		local got_s
+		providers.lookup("sentence", "cat", function(r)
+			got_s = r
+		end)
+		t.ok(seen_bodies[1]:find('\\"think\\":false', 1, true) ~= nil, "ollama_think=false must include think:false")
+		t.ok(got_s ~= nil)
+
+		-- think=true omits "think":false
+		opts.ollama_think = true
+		providers.lookup("sentence", "dog", function() end, { bypass_cache = true })
+		t.ok(seen_bodies[2]:find('\\"think\\":false', 1, true) == nil, "ollama_think=true must omit think:false")
+
+		-- Word dictionary mode parses lines & strips <think>
+		local got_src, got_w, err_w
+		providers.lookup_word("cat", function(src, res, err)
+			got_src, got_w, err_w = src, res, err
+		end)
+		t.eq(got_src, "ollama")
+		t.eq(err_w, nil)
+		t.ok(got_w and got_w.lines and #got_w.lines == 2, "must parse 2 dictionary lines")
+		t.eq(got_w.lines[1], "noun: kedi")
+		t.eq(got_w.lines[2], "verb: kedilemek")
+
+		-- Switching ollama_model misses word cache for previous model
+		local req_before = #env.subprocesses
+		opts.ollama_model = "gemma3:4b"
+		providers.lookup_word("cat", function() end)
+		t.eq(#env.subprocesses, req_before + 1, "ollama word cache must be scoped by model")
+
+		-- bypass_cache forces a new request even when cached
+		req_before = #env.subprocesses
+		providers.lookup("sentence", "cat", function() end, { bypass_cache = true })
+		t.eq(#env.subprocesses, req_before + 1, "bypass_cache must skip cache")
+
+		-- has_live_request tracks inflight live vs prefetch requests
+		local deferred_cbs = {}
+		env.subprocess_handler = function(tbl, is_async, cb)
+			deferred_cbs[#deferred_cbs + 1] = cb
+			return nil -- deferred
+		end
+		t.eq(providers.has_live_request(), false)
+		providers.lookup("sentence", "bg line", function() end, { prefetch = true })
+		t.eq(providers.has_live_request(), false, "prefetch must not mark live request active")
+		providers.lookup("sentence", "live line", function() end)
+		t.eq(providers.has_live_request(), true, "foreground lookup must mark live request active")
+		deferred_cbs[2](true, { status = 0, stdout = '{"message":{"content":"canli"}}' })
+		t.eq(providers.has_live_request(), false, "live request flag clears on completion")
+	end)
+
+	t.test("providers.suggest drops wiktionary follow-up after cancel and ollama lookup_word trims model & tracks live", function()
+		local env, opts, providers = setup({
+			provider = "ollama",
+			word_provider = "cambridge",
+			ollama_model = " qwen3:4b ",
+			lang_from = "en",
+			lang_to = "tr",
+		})
+
+		-- Cancel while cambridge_suggest is in flight -> must NOT fire wiktionary follow-up
+		local suggest_cbs = {}
+		env.subprocess_handler = function(tbl, is_async, cb)
+			suggest_cbs[#suggest_cbs + 1] = { url = tbl.stdin_data or "", cb = cb }
+			return nil
+		end
+		local cancelled_err = nil
+		providers.suggest("cat", function(_, err)
+			cancelled_err = err
+		end)
+		t.eq(#suggest_cbs, 1)
+		providers.cancel_requests()
+		suggest_cbs[1].cb(true, { status = 0, stdout = '[]' })
+		t.eq(#suggest_cbs, 1, "cancelled suggest must not spawn wiktionary follow-up")
+		t.eq(cancelled_err, "cancelled")
+
+		-- Ollama lookup_word trims ollama_model in cache key & tracks has_live_request()
+		opts.word_provider = "ollama"
+		local word_cbs = {}
+		env.subprocess_handler = function(tbl, is_async, cb)
+			word_cbs[#word_cbs + 1] = cb
+			return nil
+		end
+		t.eq(providers.has_live_request(), false)
+		providers.lookup_word("house", function() end)
+		t.eq(providers.has_live_request(), true, "lookup_word must mark live request active")
+		word_cbs[1](true, { status = 0, stdout = '{"message":{"content":"noun: ev"}}' })
+		t.eq(providers.has_live_request(), false, "lookup_word must clear live request on completion")
+
+		-- Changing whitespace around ollama_model must still hit word cache
+		opts.ollama_model = "qwen3:4b"
+		local before = #word_cbs
+		providers.lookup_word("house", function() end)
+		env.advance(0.05)
+		t.eq(#word_cbs, before, "trimmed ollama_model must match cached word entry")
 	end)
 end

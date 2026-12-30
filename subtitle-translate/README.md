@@ -11,13 +11,26 @@ mpv script that translates subtitles on screen. Hover a word for a dictionary po
 
 | Key | Action |
 | --- | --- |
-| `Alt+t` | Cycle modes: off → hover dictionary → on-demand panel → always-on panel → auto OCR |
-| `Alt+y` | OCR current frame (hardsubs / bitmap subs); press again to hide |
-| `Alt+Y` | Toggle auto-OCR mode (activates automatically on subtitle change) |
-| `Ctrl+y` | Pin the mode 2 panel until the subtitle changes |
-| `Alt+m` | Session-only settings menu |
-| `Alt+k` | Dictionary search |
-| `Alt+K` | Free-text translation |
+| `Ctrl+t` | Open Mode & Quick-Actions OSD GUI (`1`–`5` jump directly to modes, plus quick actions) |
+| `Ctrl+o` | OCR current frame (hardsubs / bitmap subs); press again to hide |
+| `Ctrl+O` | Toggle auto-OCR mode (activates automatically on subtitle change) |
+| `Ctrl+r` | Pin the on-demand panel until the subtitle changes |
+| `Ctrl+p` | Session-only settings menu |
+| `Ctrl+d` | Dictionary search |
+| `Ctrl+g` | Free-text translation |
+
+### Mode & Quick-Actions GUI (`Ctrl+t`)
+
+- Press `1`–`5` or click a row to switch directly to `off`, `dict`, `ondemand`, `always`, or `ocr`.
+- Use `j`/`k`, arrow keys, or mouse wheel to move, `Enter`/`Space` to activate, `Esc`/`q`/right-click/outside-click to close.
+- Single-key quick actions while open: `s` swap languages, `r` retry current line (bypass cache), `c` copy current translation, `d` dictionary search, `g` free-text translate, `o` one-shot OCR, `m` full settings menu.
+
+### Script Messages
+
+- `open-mode-menu`, `cycle-mode`, `set-mode <name>`, `show-translation`
+- `open-settings`, `open-search`, `open-translate`
+- `ocr-now`, `ocr-check`, `toggle-ocr-mode`
+- `swap-languages`, `retry-translation`, `clear-cache`, `copy-translation`
 
 ## Options
 
@@ -27,13 +40,14 @@ Keys
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `key_cycle_mode` | `Alt+t` | |
-| `key_dict_box` | `Alt+k` | |
-| `key_ocr` | `Alt+y` | |
-| `key_ocr_auto` | `Alt+Y` | |
-| `key_settings_menu` | `Alt+m` | |
-| `key_show_translation` | `Ctrl+y` | |
-| `key_translate_box` | `Alt+K` | |
+| `key_mode_menu` | `Ctrl+t` | Open Mode & Quick-Actions GUI |
+| `key_cycle_mode` | _(empty)_ | Legacy mode cycling (rebindable) |
+| `key_dict_box` | `Ctrl+d` | |
+| `key_ocr` | `Ctrl+o` | |
+| `key_ocr_auto` | `Ctrl+O` | |
+| `key_settings_menu` | `Ctrl+p` | |
+| `key_show_translation` | `Ctrl+r` | |
+| `key_translate_box` | `Ctrl+g` | |
 
 Translation
 
@@ -43,7 +57,7 @@ Translation
 | `lang_to` | `tr` | |
 | `mode_on_start` | `off` | `off` / `dict` / `ondemand` / `always` / `ocr` |
 | `provider` | `mymemory` | `mymemory` / `google` / `duckduckgo` / `lingva` / `libretranslate` / `deepl` / `yandex` / `ollama` |
-| `word_provider` | `cambridge` | `tureng` / `cambridge` / `wiktionary` / `reverso` |
+| `word_provider` | `cambridge` | `tureng` / `cambridge` / `wiktionary` / `reverso` / `ollama` |
 
 Panel
 
@@ -147,10 +161,11 @@ Ollama (local or remote LLM)
 | Option | Default | Description |
 | --- | --- | --- |
 | `ollama_url` | `http://127.0.0.1:11434` | Ollama server URL |
-| `ollama_model` | _(empty)_ | Model name (e.g. `translategemma:4b`; required or pick in `Alt+m`) |
+| `ollama_model` | _(empty)_ | Model name (e.g. `translategemma:4b`; required or pick in `Ctrl+p`) |
 | `ollama_timeout` | `30` | Request timeout in seconds |
 | `ollama_keep_alive` | `10m` | Keep model loaded in memory (`0` unloads immediately) |
 | `ollama_prompt` | _(empty)_ | Optional prompt template (`{from}`, `{to}`, `{from_code}`, `{to_code}`, `{text}`) |
+| `ollama_think` | `no` | Enable model thinking traces (`no` sends `"think":false` for faster output) |
 | `ollama_api_key` | _(empty)_ | Optional Bearer token for remote/proxied Ollama |
 | `ollama_api_path` | _(empty)_ | Path for the secret |
 
@@ -158,7 +173,7 @@ Ollama (local or remote LLM)
 
 ## OCR
 
-`Alt+y` runs one-shot OCR on the current frame. `Alt+Y` (or mode 4 via `Alt+t`) enables auto-OCR mode, which automatically detects subtitle changes (both burned-in hardsubs via fast visual change detection and bitmap tracks like PGS/VobSub via subtitle timing events) and translates them continuously.
+`Ctrl+o` runs one-shot OCR on the current frame. `Ctrl+O` (or mode `5` in `Ctrl+t`) enables auto-OCR mode, which automatically detects subtitle changes (both burned-in hardsubs via fast visual change detection and bitmap tracks like PGS/VobSub via subtitle timing events) and translates them continuously.
 
 General
 

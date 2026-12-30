@@ -333,4 +333,82 @@ return function(t)
 		t.ok(seen_shutdown, "ocr.shutdown must POST /shutdown to unix socket")
 		t.ok(#env.aborted_handles >= 1, "ocr.shutdown must abort worker async handle")
 	end)
+
+	t.test("ocr ignores secondary-sid bitmap, guards cancelled preprocess_raw, and aborts old daemon handle on respawn", function()
+		-- 1. secondary-sid bitmap track must not trigger bitmap capture mode
+		local env, _, ocr = setup({ ocr_backend = "tesseract" })
+		env.props["secondary-sid"] = 2
+		env.props["track-list"] = {
+			{ type = "sub", id = 1, selected = true, codec = "subrip" },
+			{ type = "sub", id = 2, selected = true, codec = "hdmv_pgs_subtitle" },
+		}
+		t.eq(ocr.is_bitmap_sub_track(), false, "secondary-sid bitmap track must be ignored")
+
+		-- 2. cancelled preprocess_raw must not fall back to capture_frame
+		local env2, _, ocr2 = setup({ ocr_backend = "tesseract" })
+		env2.props["path"] = "/tmp/video.mkv"
+		local raw_frame = make_raw_frame(64, 32, 20, { x0 = 8, x1 = 56, y0 = 18, y1 = 28 })
+		local preprocess_cb = nil
+		local screenshot_file_called = false
+		env2.commandv_handler = function(args)
+			if args[1] == "screenshot-to-file" then
+				screenshot_file_called = true
+			end
+		end
+		env2.subprocess_handler = function(tbl, is_async, cb)
+			if tbl[1] == "screenshot-raw" then
+				return true, raw_frame
+			end
+			if not is_async then
+				return true, { status = 0, stdout = "/usr/bin/ffmpeg\n" }
+			end
+			preprocess_cb = cb
+			return nil
+		end
+		ocr2.recognize_now(function() end)
+		t.ok(preprocess_cb ~= nil, "preprocess_raw should be pending")
+		ocr2.cancel()
+		preprocess_cb(false, { status = 1, stderr = "killed" })
+		t.eq(screenshot_file_called, false, "cancelled preprocess_raw must not fall back to screenshot-to-file")
+
+		-- 3. daemon_request failure aborts previous daemon handle before respawning
+		local env3, _, ocr3 = setup({ ocr_backend = "rapidocr", ocr_daemon = true })
+		env3.props["path"] = "/tmp/video.mkv"
+		local post_attempts = 0
+		env3.subprocess_handler = function(tbl, is_async, cb)
+			if tbl[1] == "screenshot-raw" then
+				return true, raw_frame
+			end
+			local a = tbl.args or {}
+			if not is_async then
+				return true, { status = 0, stdout = "/usr/bin/ok\n" }
+			end
+			if a[1] == "python3" then
+				return nil
+			end
+			if a[1] == "curl" and a[#a] == "http://localhost/health" then
+				cb(true, { status = 0, stdout = '{"ok":true,"pid":9999}' })
+				return nil
+			end
+			if a[1] == "curl" and a[#a] == "http://localhost/ocr" then
+				post_attempts = post_attempts + 1
+				if post_attempts == 1 then
+					cb(false, { status = 7, stderr = "connection refused" })
+				else
+					cb(true, { status = 0, stdout = '{"ok":true,"text":"Recovered","elapsed_ms":10}' })
+				end
+				return nil
+			end
+			cb(true, { status = 0, stdout = "" })
+			return nil
+		end
+		local got_text
+		ocr3.recognize_now(function(txt)
+			got_text = txt
+		end)
+		env3.advance(0.1)
+		env3.advance(0.1)
+		t.eq(got_text, "Recovered")
+		t.ok(#env3.aborted_handles >= 1, "daemon respawn must abort old daemon handle")
+	end)
 end

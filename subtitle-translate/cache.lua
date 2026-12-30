@@ -240,8 +240,11 @@ end
 
 function M.lookup_cache_key(kind, text, provider_name)
 	local prov = provider_name or opts.provider
-	if prov == "ollama" and opts and type(opts.ollama_model) == "string" and opts.ollama_model ~= "" then
-		prov = "ollama:" .. opts.ollama_model
+	if prov == "ollama" and opts and type(opts.ollama_model) == "string" then
+		local model = util.trim(opts.ollama_model)
+		if model ~= "" then
+			prov = "ollama:" .. model
+		end
 	end
 	return prov
 		.. "|"
@@ -318,6 +321,24 @@ function M.purge_by_key(key)
 			dirty = true
 			schedule_save()
 		end
+	end
+end
+
+function M.clear()
+	if save_timer then
+		save_timer:kill()
+		save_timer = nil
+	end
+	cache = {}
+	touched = {}
+	persist = {}
+	use_seq = 0
+	cache_count = 0
+	if disk_enabled() then
+		dirty = true
+		M.save_now()
+	else
+		dirty = false
 	end
 end
 

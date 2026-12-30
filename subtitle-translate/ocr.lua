@@ -156,8 +156,9 @@ function M.is_bitmap_sub_track()
 	if type(tracks) ~= "table" then
 		return false
 	end
+	local secondary_sid = mp.get_property_native("secondary-sid")
 	for _, t in ipairs(tracks) do
-		if type(t) == "table" and t.type == "sub" and t.selected then
+		if type(t) == "table" and t.type == "sub" and t.selected and (secondary_sid == nil or t.id ~= secondary_sid) then
 			local codec = type(t.codec) == "string" and t.codec:lower() or ""
 			if BITMAP_SUB_CODECS[codec] then
 				return true
@@ -957,9 +958,13 @@ local function daemon_request(payload, cb, retried)
 				-- Worker may have exited due to idle timeout: respawn once
 				daemon.ready = false
 				if daemon.sock == sock then
+					local old_handle = daemon.handle
+					daemon.handle = nil
+					if old_handle and mp.abort_async_command then
+						pcall(mp.abort_async_command, old_handle)
+					end
 					cleanup(sock)
 					daemon.sock = nil
-					daemon.handle = nil
 				end
 				if not retried then
 					daemon_request(payload, cb, true)
@@ -1609,6 +1614,10 @@ local function run_backend_on_crop(backend, seq, raw_crop, target, cb)
 			log("ocr: raw write failed (" .. tostring(werr) .. "), falling back")
 		end
 		preprocess_raw(raw_crop, backend.preprocess_mode or "default", function(cropped, perr)
+			if seq ~= st.seq then
+				cleanup(cropped)
+				return
+			end
 			if cropped then
 				invoke(cropped, nil, nil)
 				return

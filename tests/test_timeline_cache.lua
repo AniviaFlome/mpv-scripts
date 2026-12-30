@@ -155,4 +155,67 @@ return function(t)
 		os.remove(cache_path)
 		os.execute("rmdir " .. tmp_dir .. " 2>/dev/null || true")
 	end)
+
+	t.test("timeline ignores secondary-sid, guards stale async gen before loading reset, resolves relative external sub, and cache trims ollama_model", function()
+		local env, opts, timeline, _, cache = setup_timeline({ provider = "ollama", ollama_model = " gemma3:4b " })
+		t.eq(cache.lookup_cache_key("sentence", "hi"), "ollama:gemma3:4b|sentence|en>tr|hi", "cache key must trim ollama_model")
+
+		-- secondary-sid bitmap track selected after primary text track must be ignored
+		local ext_dir = "/tmp/mpv-tl-rel-" .. tostring(os.time())
+		os.execute("mkdir -p " .. ext_dir)
+		local rel_sub = ext_dir .. "/ep1.srt"
+		local f = assert(io.open(rel_sub, "w"))
+		f:write("1\n00:00:01,000 --> 00:00:02,000\nRelative line\n")
+		f:close()
+
+		env.props["working-directory"] = ext_dir
+		env.props["secondary-sid"] = 2
+		env.props["track-list"] = {
+			{ type = "sub", id = 2, selected = true, codec = "hdmv_pgs_subtitle", ["ff-index"] = 5 },
+			{ type = "sub", id = 1, selected = true, external = true, ["external-filename"] = "ep1.srt" },
+		}
+		local curl_calls = 0
+		env.subprocess_handler = function(tbl, is_async, cb)
+			if tbl.args and tbl.args[1] == "curl" then
+				curl_calls = curl_calls + 1
+				cb(true, { status = 0, stdout = '{"message":{"content":"ok"}}' })
+			end
+			return nil
+		end
+		timeline.schedule_reload(0.05)
+		env.advance(0.1)
+		t.ok(curl_calls >= 1, "relative external sub must be resolved against working-directory and skip secondary-sid")
+
+		os.remove(rel_sub)
+		os.execute("rmdir " .. ext_dir .. " 2>/dev/null || true")
+
+		-- Stale async ffmpeg callback must not clobber tl.loading of a newer load
+		local env2, _, timeline2 = setup_timeline({ prefetch_concurrency = 1, prefetch_ahead = 2 })
+		env2.props["path"] = "/tmp/video.mkv"
+		env2.props["track-list"] = { { type = "sub", id = 1, selected = true, ["ff-index"] = 2 } }
+		local ffmpeg_cbs = {}
+		env2.subprocess_handler = function(tbl, is_async, cb)
+			local cmd = tbl.args and tbl.args[1]
+			if cmd == "sh" then
+				return true, { status = 0, stdout = "/usr/bin/ffmpeg\n" }
+			elseif cmd == "/usr/bin/ffmpeg" then
+				ffmpeg_cbs[#ffmpeg_cbs + 1] = cb
+				return nil
+			end
+			return true, { status = 0, stdout = "" }
+		end
+		timeline2.schedule_reload(0.05)
+		env2.advance(0.1)
+		t.eq(#ffmpeg_cbs, 1)
+		-- Reset and start a second extraction
+		timeline2.reset()
+		timeline2.schedule_reload(0.05)
+		env2.advance(0.1)
+		t.eq(#ffmpeg_cbs, 2)
+		-- First (stale) extraction finishes -> must NOT clear tl.loading for second extraction
+		ffmpeg_cbs[1](true, { status = 0, stdout = "" })
+		timeline2.schedule_reload(0.05)
+		env2.advance(0.1)
+		t.eq(#ffmpeg_cbs, 2, "stale ffmpeg callback must not clear tl.loading and trigger duplicate extraction")
+	end)
 end

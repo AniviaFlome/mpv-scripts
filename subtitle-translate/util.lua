@@ -111,28 +111,6 @@ function M.json_quote(s)
 		.. '"'
 end
 
-function M.json_serialize(v)
-	local t = type(v)
-	if t == "string" then
-		return M.json_quote(v)
-	elseif t == "number" or t == "boolean" then
-		return tostring(v)
-	elseif t == "table" then
-		local parts = {}
-		if #v > 0 then
-			for _, item in ipairs(v) do
-				parts[#parts + 1] = M.json_serialize(item)
-			end
-			return "[" .. table.concat(parts, ",") .. "]"
-		end
-		for k, item in pairs(v) do
-			parts[#parts + 1] = M.json_quote(tostring(k)) .. ":" .. M.json_serialize(item)
-		end
-		return "{" .. table.concat(parts, ",") .. "}"
-	end
-	return '""'
-end
-
 function M.utf8_chr(cp)
 	if cp < 0x80 then
 		return string.char(cp)

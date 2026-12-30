@@ -8,6 +8,7 @@ local M = {}
 local opts = nil
 local req_seq = 0
 local req_gen = 0
+local live_inflight = 0
 local NEUTRAL_UA = "mpv-subtitle-translate/1.0"
 local BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0"
 
@@ -17,6 +18,11 @@ end
 
 function M.cancel_requests()
 	req_gen = req_gen + 1
+	live_inflight = 0
+end
+
+function M.has_live_request()
+	return live_inflight > 0
 end
 
 local function http_request(def, cb, retried)
@@ -580,50 +586,103 @@ local function parse_ollama_tags(body)
 	return out
 end
 
+local function build_ollama_word_prompt(word)
+	local from_code = sanitize_lang(opts.lang_from, "auto")
+	local to_code = sanitize_lang(opts.lang_to, "en")
+	local from_name = from_code == "auto" and "the source language" or (ollama_lang_name(from_code) .. " (" .. from_code .. ")")
+	local to_name = ollama_lang_name(to_code) .. " (" .. to_code .. ")"
+	return "You are a concise bilingual dictionary from "
+		.. from_name
+		.. " to "
+		.. to_name
+		.. ". List up to 6 common translations or brief definitions, one short line per part of speech in the format `pos: translation1, translation2`. Produce only those lines, with no markdown fences, numbering, or commentary.\n\nWord: "
+		.. word
+end
+
+local function parse_ollama_word(body)
+	local content, err = parse_ollama(body)
+	if not content then
+		return nil, err
+	end
+	content = content:gsub("```[%w_-]*%s*", ""):gsub("```", "")
+	local lines = {}
+	for line in (content .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+		local cleaned = util.trim(line)
+		if cleaned ~= "" then
+			lines[#lines + 1] = cleaned
+			if #lines >= 16 then
+				break
+			end
+		end
+	end
+	if #lines == 0 then
+		return nil, "ollama returned no dictionary results"
+	end
+	return { lines = lines }
+end
+
+local function ollama_chat(prompt, cb)
+	local model = type(opts.ollama_model) == "string" and util.trim(opts.ollama_model) or ""
+	if model == "" then
+		cb(nil, "ollama needs a model — set ollama_model or choose one in settings")
+		return
+	end
+	local base = type(opts.ollama_url) == "string" and util.trim(opts.ollama_url) or ""
+	if base == "" then
+		base = "http://127.0.0.1:11434"
+	end
+	base = base:gsub("/+$", "")
+	local body = '{"model":'
+		.. json_quote(model)
+		.. ',"messages":[{"role":"user","content":'
+		.. json_quote(prompt)
+		.. '}],"stream":false'
+	if opts.ollama_think ~= true then
+		body = body .. ',"think":false'
+	end
+	body = body .. ',"options":{"temperature":0}'
+	local keep_alive = type(opts.ollama_keep_alive) == "string" and util.trim(opts.ollama_keep_alive) or ""
+	if keep_alive ~= "" then
+		body = body .. ',"keep_alive":' .. json_quote(keep_alive)
+	end
+	body = body .. "}"
+	local headers = { "Content-Type: application/json" }
+	local api_key = type(opts.ollama_api_key) == "string" and util.trim(opts.ollama_api_key) or ""
+	if api_key ~= "" then
+		headers[#headers + 1] = "Authorization: Bearer " .. api_key
+	end
+	local timeout = tonumber(opts.ollama_timeout) or 30
+	if timeout < 1 then
+		timeout = 30
+	end
+	http_request({
+		url = base .. "/api/chat",
+		method_label = "POST ollama (" .. model .. ")",
+		headers = headers,
+		body = body,
+		timeout = timeout,
+	}, cb)
+end
+
 providers.ollama = {
 	sentence = function(text, cb)
-		local model = type(opts.ollama_model) == "string" and util.trim(opts.ollama_model) or ""
-		if model == "" then
-			cb(nil, "ollama needs a model — set ollama_model or choose one in settings")
-			return
-		end
-		local base = type(opts.ollama_url) == "string" and util.trim(opts.ollama_url) or ""
-		if base == "" then
-			base = "http://127.0.0.1:11434"
-		end
-		base = base:gsub("/+$", "")
 		local prompt = build_ollama_prompt(text)
-		local body = '{"model":'
-			.. json_quote(model)
-			.. ',"messages":[{"role":"user","content":'
-			.. json_quote(prompt)
-			.. '}],"stream":false,"options":{"temperature":0}'
-		local keep_alive = type(opts.ollama_keep_alive) == "string" and util.trim(opts.ollama_keep_alive) or ""
-		if keep_alive ~= "" then
-			body = body .. ',"keep_alive":' .. json_quote(keep_alive)
-		end
-		body = body .. "}"
-		local headers = { "Content-Type: application/json" }
-		local api_key = type(opts.ollama_api_key) == "string" and util.trim(opts.ollama_api_key) or ""
-		if api_key ~= "" then
-			headers[#headers + 1] = "Authorization: Bearer " .. api_key
-		end
-		local timeout = tonumber(opts.ollama_timeout) or 30
-		if timeout < 1 then
-			timeout = 30
-		end
-		http_request({
-			url = base .. "/api/chat",
-			method_label = "POST ollama (" .. model .. ")",
-			headers = headers,
-			body = body,
-			timeout = timeout,
-		}, function(resp, err)
+		ollama_chat(prompt, function(resp, err)
 			if not resp then
 				cb(nil, err)
 				return
 			end
 			cb(parse_ollama(resp))
+		end)
+	end,
+	word = function(word, cb)
+		local prompt = build_ollama_word_prompt(word)
+		ollama_chat(prompt, function(resp, err)
+			if not resp then
+				cb(nil, err)
+				return
+			end
+			cb(parse_ollama_word(resp))
 		end)
 	end,
 }
@@ -826,7 +885,14 @@ lookup_word_via = function(source, word, cb)
 		cb(source, nil, source .. " has no word dictionary")
 		return
 	end
-	local key = "wordprov|" .. source .. "|" .. opts.lang_from .. ">" .. opts.lang_to .. "|" .. word
+	local prov_key = source
+	if source == "ollama" and opts and type(opts.ollama_model) == "string" then
+		local model = util.trim(opts.ollama_model)
+		if model ~= "" then
+			prov_key = "ollama:" .. model
+		end
+	end
+	local key = "wordprov|" .. prov_key .. "|" .. opts.lang_from .. ">" .. opts.lang_to .. "|" .. word
 	local cached = cache.get_by_key(key)
 	if cached ~= nil then
 		if opts.verbose then
@@ -842,7 +908,16 @@ lookup_word_via = function(source, word, cb)
 		end)
 		return
 	end
+	local gen = req_gen
+	local finished = false
+	live_inflight = live_inflight + 1
 	wp.word(word, function(res, err)
+		if not finished then
+			finished = true
+			if gen == req_gen then
+				live_inflight = math.max(0, live_inflight - 1)
+			end
+		end
 		if res then
 			cache.store_by_key(key, res)
 		end
@@ -1112,7 +1187,12 @@ function M.suggest(prefix, cb)
 		end
 	end
 	-- provider hits + wiktionary always UNIONed: thin provider lists enrich instead of blocking fallback
-	local function with_wiktionary_union(first)
+	local gen = req_gen
+	local function with_wiktionary_union(first, err)
+		if gen ~= req_gen or err == "cancelled" then
+			cb(nil, "cancelled")
+			return
+		end
 		wiktionary_suggest(prefix, function(second)
 			local seen = {}
 			local out = {}
@@ -1153,34 +1233,53 @@ function M.suggest(prefix, cb)
 	end
 end
 
-function M.lookup(kind, text, cb)
+function M.lookup(kind, text, cb, flags)
 	local provider = providers[opts.provider]
 	if not provider then
 		cb(nil, "unknown provider '" .. tostring(opts.provider) .. "'")
 		return
 	end
 	local key = cache.lookup_cache_key(kind, text)
-	local cached = cache.get(kind, text)
-	if cached ~= nil then
-		if opts.verbose then
-			util.log("cache hit: " .. kind)
-		end
-		local gen = req_gen
-		mp.add_timeout(0, function()
-			if gen ~= req_gen then
-				cb(nil, "cancelled")
-				return
+	local bypass_cache = type(flags) == "table" and flags.bypass_cache == true
+	local is_live = not (type(flags) == "table" and flags.prefetch == true)
+	if not bypass_cache then
+		local cached = cache.get(kind, text)
+		if cached ~= nil then
+			if opts.verbose then
+				util.log("cache hit: " .. kind)
 			end
-			cb(cached)
-		end)
-		return
+			local gen = req_gen
+			mp.add_timeout(0, function()
+				if gen ~= req_gen then
+					cb(nil, "cancelled")
+					return
+				end
+				cb(cached)
+			end)
+			return
+		end
+	end
+	local gen = req_gen
+	local finished = false
+	local function track_done()
+		if finished then
+			return
+		end
+		finished = true
+		if is_live and gen == req_gen then
+			live_inflight = math.max(0, live_inflight - 1)
+		end
 	end
 	if kind == "word" and not provider.word then
 		if type(provider.sentence) ~= "function" then
 			cb(nil, "provider '" .. tostring(opts.provider) .. "' does not support word translation")
 			return
 		end
+		if is_live then
+			live_inflight = live_inflight + 1
+		end
 		provider.sentence(text, function(res, err)
+			track_done()
 			if res then
 				res = { main = res }
 				cache.store(key, res, false)
@@ -1196,7 +1295,11 @@ function M.lookup(kind, text, cb)
 		cb(nil, "provider '" .. tostring(opts.provider) .. "' does not support " .. tostring(kind) .. " translation")
 		return
 	end
+	if is_live then
+		live_inflight = live_inflight + 1
+	end
 	fn(text, function(res, err)
+		track_done()
 		if res then
 			cache.store(key, res, kind == "sentence")
 			cb(res)
@@ -1214,6 +1317,7 @@ M.parse = {
 	deepl = parse_deepl,
 	yandex = parse_yandex,
 	ollama = parse_ollama,
+	ollama_word = parse_ollama_word,
 	ollama_tags = parse_ollama_tags,
 	duckduckgo = parse_duckduckgo,
 	duckduckgo_vqd = parse_ddg_vqd,

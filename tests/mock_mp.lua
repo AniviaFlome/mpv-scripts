@@ -311,11 +311,17 @@ function M.new()
 		env.messages[name] = fn
 	end
 
-	local function add_bind(key, name, fn, flags, forced)
-		if key == nil or key == "" then
-			env.bindings[name] = { key = key, name = name, fn = fn, flags = flags, forced = forced }
-			return
+	local function remove_binding_order(name)
+		for i = #env.binding_order, 1, -1 do
+			if env.binding_order[i] == name then
+				table.remove(env.binding_order, i)
+			end
 		end
+	end
+
+	local function add_bind(key, name, fn, flags, forced)
+		remove_binding_order(name)
+		env.binding_order[#env.binding_order + 1] = name
 		env.bindings[name] = { key = key, name = name, fn = fn, flags = flags, forced = forced }
 	end
 
@@ -329,6 +335,7 @@ function M.new()
 
 	function mp.remove_key_binding(name)
 		env.bindings[name] = nil
+		remove_binding_order(name)
 	end
 
 	function mp.create_osd_overlay(fmt)
@@ -525,9 +532,10 @@ function M.new()
 	}
 
 	function env.press_key(key_name, key_text)
-		-- 1. Forced exact binding
-		for _, b in pairs(env.bindings) do
-			if b.forced and b.key == key_name then
+		-- 1. Forced exact binding (LIFO, matching mpv's stacking order)
+		for i = #env.binding_order, 1, -1 do
+			local b = env.bindings[env.binding_order[i]]
+			if b and b.forced and b.key == key_name then
 				local complex = type(b.flags) == "table" and b.flags.complex
 				if complex then
 					b.fn({ event = "down", key_name = key_name, key_text = key_text or key_name })
@@ -547,16 +555,18 @@ function M.new()
 					txt = key_name
 				end
 			end
-			for _, b in pairs(env.bindings) do
-				if b.forced and b.key == "any_unicode" then
+			for i = #env.binding_order, 1, -1 do
+				local b = env.bindings[env.binding_order[i]]
+				if b and b.forced and b.key == "any_unicode" then
 					b.fn({ event = "down", key_name = key_name, key_text = txt })
 					return b.name
 				end
 			end
 		end
-		-- 3. Normal exact binding
-		for _, b in pairs(env.bindings) do
-			if not b.forced and b.key == key_name then
+		-- 3. Normal exact binding (LIFO)
+		for i = #env.binding_order, 1, -1 do
+			local b = env.bindings[env.binding_order[i]]
+			if b and not b.forced and b.key == key_name then
 				local complex = type(b.flags) == "table" and b.flags.complex
 				if complex then
 					b.fn({ event = "down", key_name = key_name, key_text = key_text or key_name })
@@ -586,6 +596,7 @@ function M.new()
 			"search",
 			"translate",
 			"menu",
+			"mode_gui",
 		}) do
 			package.loaded[mod] = nil
 		end

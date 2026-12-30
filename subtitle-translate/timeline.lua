@@ -301,8 +301,9 @@ local function selected_sub_track()
 	if not tracks then
 		return nil
 	end
+	local secondary_sid = mp.get_property_native("secondary-sid")
 	for _, t in ipairs(tracks) do
-		if t.type == "sub" and t.selected then
+		if t.type == "sub" and t.selected and (secondary_sid == nil or t.id ~= secondary_sid) then
 			return t
 		end
 	end
@@ -365,7 +366,12 @@ local function prefetch_step()
 	if not opts.prefetch or #tl.entries == 0 then
 		return
 	end
-	if tl.active >= (opts.prefetch_concurrency or 2) then
+	local max_conc = (opts.provider == "ollama") and 1 or (opts.prefetch_concurrency or 2)
+	if tl.active >= max_conc then
+		return
+	end
+	if opts.provider == "ollama" and providers.has_live_request() then
+		mp.add_timeout(0.5, prefetch_step)
 		return
 	end
 	if M.quota_active() then
@@ -416,7 +422,7 @@ local function prefetch_step()
 					end
 				end
 				mp.add_timeout(1.0, prefetch_step)
-			end)
+			end, { prefetch = true })
 			return
 		end
 	end
@@ -446,9 +452,19 @@ local function load_timeline()
 	local gen = tl.gen
 	if track.external and track["external-filename"] then
 		local path = track["external-filename"]
-		if path:match("^%a+:") then
+		if path:match("^[%a][%w%+%-%.]*://") or path:match("^data:") then
 			tl.loading = false
 			return
+		end
+		if path:sub(1, 1) ~= "/" and not path:match("^%a:[/\\]") then
+			local cwd = mp.get_property("working-directory")
+			if type(cwd) == "string" and cwd ~= "" then
+				if cwd:sub(-1) == "/" or cwd:sub(-1) == "\\" then
+					path = cwd .. path
+				else
+					path = cwd .. "/" .. path
+				end
+			end
 		end
 		local f = io.open(path, "r")
 		if not f then
@@ -514,10 +530,10 @@ local function load_timeline()
 		capture_stderr = true,
 		playback_only = false,
 	}, function(success, result)
-		tl.loading = false
 		if gen ~= tl.gen then
 			return
 		end
+		tl.loading = false
 		-- drop stale ffmpeg results
 		local cur = selected_sub_track()
 		if not cur then
