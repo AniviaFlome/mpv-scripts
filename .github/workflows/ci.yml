@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LuaJIT
+        run: sudo apt-get update && sudo apt-get install -y luajit
+      - name: Run LuaJIT test suite
+        run: luajit tests/run.lua
+      - name: Check Python worker syntax
+        run: python3 -m py_compile subtitle-translate/ocr_worker.py

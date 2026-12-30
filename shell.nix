@@ -1,4 +1,4 @@
-{ pkgs ? import <nixpkgs> { } }:
+{ pkgs ? import <nixpkgs> { }, withPaddleOCR ? false }:
 
 pkgs.mkShell {
   packages = with pkgs; [
@@ -12,9 +12,10 @@ pkgs.mkShell {
     (python3.withPackages (ps: with ps; [
       rapidocr-onnxruntime
       easyocr
-      paddleocr
       imagesize
       pypdfium2
+    ] ++ pkgs.lib.optionals withPaddleOCR [
+      paddleocr
     ]))
   ];
 }
