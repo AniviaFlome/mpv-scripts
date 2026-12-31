@@ -26,6 +26,12 @@ return function(t)
 			ollama_prompt = "",
 			ollama_api_key = "",
 			ollama_think = false,
+			llamacpp_url = "http://127.0.0.1:8080",
+			llamacpp_model = "",
+			llamacpp_timeout = 30,
+			llamacpp_prompt = "",
+			llamacpp_api_key = "",
+			llamacpp_think = false,
 			disk_cache = false,
 			cache_max_entries = 100,
 			verbose = false,
@@ -94,7 +100,7 @@ return function(t)
 	-- BUG-011: JSON parsers reject scalar JSON values & malformed nested structures safely
 	t.test("providers.parse.* handle JSON scalars and malformed payloads without crashing", function()
 		local _, _, providers = setup()
-		for _, name in ipairs({ "google", "lingva", "libretranslate", "deepl", "yandex", "ollama", "mymemory", "duckduckgo" }) do
+		for _, name in ipairs({ "google", "lingva", "libretranslate", "deepl", "yandex", "ollama", "llamacpp", "mymemory", "duckduckgo" }) do
 			local ok, res, err = pcall(providers.parse[name], "123")
 			t.ok(ok, name .. " crashed on JSON scalar: " .. tostring(res))
 			t.eq(res, nil)
@@ -357,5 +363,126 @@ return function(t)
 		providers.lookup_word("house", function() end)
 		env.advance(0.05)
 		t.eq(#word_cbs, before, "trimmed ollama_model must match cached word entry")
+	end)
+
+	t.test("providers.llamacpp supports optional model, /v1 normalization, Bearer secret, think toggle, errors, word mode, and /v1/models", function()
+		local env, opts, providers, cache = setup({
+			provider = "llamacpp",
+			word_provider = "llamacpp",
+			llamacpp_url = "http://127.0.0.1:8080",
+			llamacpp_model = "",
+			llamacpp_api_key = "llama-bearer-secret",
+			llamacpp_think = false,
+			lang_from = "en",
+			lang_to = "tr",
+		})
+
+		-- Empty llamacpp_model succeeds and omits "model" field from body
+		local seen = {}
+		env.subprocess_handler = function(tbl, is_async, cb)
+			seen[#seen + 1] = tbl
+			local resp = '{"choices":[{"message":{"role":"assistant","content":"<think>draft</think>  Merhaba dünya  "}}]}'
+			if cb then
+				cb(true, { status = 0, stdout = resp })
+			end
+			return { success = true, result = { status = 0, stdout = resp } }
+		end
+		local got, gerr
+		providers.lookup("sentence", "Hello world", function(r, e)
+			got, gerr = r, e
+		end)
+		t.eq(gerr, nil)
+		t.eq(got, "Merhaba dünya")
+		local req = seen[1]
+		local argv_joined = table.concat(req.args, " ")
+		t.ok(not argv_joined:find("llama-bearer-secret", 1, true), "llamacpp_api_key must not leak in argv")
+		t.ok(req.stdin_data:find("http://127.0.0.1:8080/v1/chat/completions", 1, true) ~= nil, "must target /v1/chat/completions")
+		t.ok(req.stdin_data:find("Authorization: Bearer llama-bearer-secret", 1, true) ~= nil)
+		t.ok(req.stdin_data:find('\\"model\\":', 1, true) == nil, "empty llamacpp_model must omit model field")
+		t.ok(req.stdin_data:find('\\"enable_thinking\\":false', 1, true) ~= nil, "llamacpp_think=false must send chat_template_kwargs")
+
+		-- Header injection guard for API key containing CR/LF
+		opts.llamacpp_api_key = "bad\r\nX-Evil: 1"
+		local inj_err
+		providers.lookup("sentence", "inj check", function(_, e)
+			inj_err = e
+		end, { bypass_cache = true })
+		t.ok(inj_err ~= nil, "must reject llamacpp_api_key with CR/LF")
+		opts.llamacpp_api_key = ""
+
+		-- Trailing /v1 in llamacpp_url must not produce /v1/v1
+		opts.llamacpp_url = "http://127.0.0.1:1234/v1/"
+		opts.llamacpp_think = true
+		opts.llamacpp_model = " qwen3:4b "
+		providers.lookup("sentence", "Second line", function() end, { bypass_cache = true })
+		local req2 = seen[#seen]
+		t.ok(req2.stdin_data:find("http://127.0.0.1:1234/v1/chat/completions", 1, true) ~= nil, "must not duplicate /v1")
+		t.ok(req2.stdin_data:find("v1/v1", 1, true) == nil, "must not contain /v1/v1")
+		t.ok(req2.stdin_data:find('\\"model\\":\\"qwen3:4b\\"', 1, true) ~= nil, "must include trimmed model")
+		t.ok(req2.stdin_data:find("chat_template_kwargs", 1, true) == nil, "llamacpp_think=true must omit chat_template_kwargs")
+
+		-- Custom prompt safely handles % characters
+		opts.llamacpp_prompt = "Translate {from}->{to}: {text}"
+		local ok_p, crash = pcall(providers.lookup, "sentence", "100% ready", function() end, { bypass_cache = true })
+		t.ok(ok_p, "custom llamacpp_prompt must not crash on %: " .. tostring(crash))
+
+		-- Error payload parsing (object message and plain string)
+		local _, eobj = providers.parse.llamacpp('{"error":{"message":"model not found"}}')
+		t.eq(eobj, "llamacpp: model not found")
+		local _, estr = providers.parse.llamacpp('{"error":"busy"}')
+		t.eq(estr, "llamacpp: busy")
+
+		-- Word dictionary mode, trimmed model cache scoping, and live request tracking
+		local word_cbs = {}
+		env.subprocess_handler = function(tbl, is_async, cb)
+			word_cbs[#word_cbs + 1] = cb
+			return nil
+		end
+		t.eq(providers.has_live_request(), false)
+		local wsrc, wres, werr
+		providers.lookup_word("cat", function(src, res, err)
+			wsrc, wres, werr = src, res, err
+		end)
+		t.eq(providers.has_live_request(), true, "llamacpp lookup_word must mark live request active")
+		word_cbs[1](true, { status = 0, stdout = '{"choices":[{"message":{"content":"<think>t</think>noun: kedi\\nverb: miyavlamak"}}]}' })
+		t.eq(providers.has_live_request(), false, "llamacpp lookup_word must clear live request on completion")
+		t.eq(wsrc, "llamacpp")
+		t.eq(werr, nil)
+		t.ok(wres and wres.lines and #wres.lines == 2 and wres.lines[1] == "noun: kedi" and wres.lines[2] == "verb: miyavlamak")
+
+		-- Trimmed model matches cached word entry
+		opts.llamacpp_model = "qwen3:4b"
+		local before_word = #word_cbs
+		providers.lookup_word("cat", function() end)
+		env.advance(0.05)
+		t.eq(#word_cbs, before_word, "trimmed llamacpp_model must hit word cache")
+
+		-- Switching model misses word cache
+		opts.llamacpp_model = "gemma3:4b"
+		providers.lookup_word("cat", function() end)
+		t.eq(#word_cbs, before_word + 1, "different llamacpp_model must miss word cache")
+
+		-- list_llamacpp_models parses /v1/models and respects /v1 dedup
+		local models_url = nil
+		env.subprocess_handler = function(tbl)
+			models_url = tbl.stdin_data
+			return {
+				success = true,
+				result = { status = 0, stdout = '{"data":[{"id":"model-a"},{"id":"model-b"},{"id":"model-a"}]}' },
+			}
+		end
+		local models
+		providers.list_llamacpp_models(function(list)
+			models = list
+		end)
+		t.ok(models_url:find("http://127.0.0.1:1234/v1/models", 1, true) ~= nil, "list_llamacpp_models must hit /v1/models without /v1/v1")
+		t.ok(type(models) == "table" and #models == 2 and models[1] == "model-a" and models[2] == "model-b")
+
+		-- Cache key scopes by llamacpp_model when set
+		local k1 = cache.lookup_cache_key("sentence", "hi")
+		opts.llamacpp_model = ""
+		local k2 = cache.lookup_cache_key("sentence", "hi")
+		t.eq(k1, "llamacpp:gemma3:4b|sentence|en>tr|hi")
+		t.eq(k2, "llamacpp|sentence|en>tr|hi")
 	end)
 end

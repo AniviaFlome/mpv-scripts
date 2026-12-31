@@ -446,4 +446,57 @@ return function(t)
 		end
 		t.eq(selects_after, selects_before, "rebound key_mode_menu='m' must not open settings menu")
 	end)
+
+	t.test("llamacpp menu picker and connection error formatting", function()
+		local env, mod = load_main({ mode_on_start = "always", provider = "llamacpp", llamacpp_url = "http://127.0.0.1:8080", llamacpp_model = "" })
+		env.subprocess_handler = function(tbl, is_async, cb)
+			if tbl.args and tbl.args[1] == "curl" then
+				cb(true, { status = 7, stderr = "curl: (7) Failed to connect to 127.0.0.1 port 8080" })
+			end
+			return nil
+		end
+		env.mp.set_property("sub-text", "Conn test")
+		local line_ov = env.overlays[1]
+		t.ok(
+			line_ov.data:find("llamacpp: cannot connect to http://127.0.0.1:8080", 1, true) ~= nil,
+			"must show actionable llamacpp connect error, got: " .. tostring(line_ov.data)
+		)
+
+		-- Settings menu includes llamacpp in both Sentence and Dictionary providers
+		env.messages["open-settings"]()
+		env.input_calls[#env.input_calls].cfg.submit(1)
+		local prov_items = env.input_calls[#env.input_calls].cfg.items
+		local has_llama_s = false
+		for _, name in ipairs(prov_items) do
+			if name == "llamacpp" then
+				has_llama_s = true
+			end
+		end
+		t.ok(has_llama_s, "sentence providers must include llamacpp")
+
+		env.messages["open-settings"]()
+		env.input_calls[#env.input_calls].cfg.submit(2)
+		local word_items = env.input_calls[#env.input_calls].cfg.items
+		local has_llama_w = false
+		for _, name in ipairs(word_items) do
+			if name == "llamacpp" then
+				has_llama_w = true
+			end
+		end
+		t.ok(has_llama_w, "word providers must include llamacpp")
+
+		-- Item 15 opens llama.cpp model picker populated from /v1/models
+		env.subprocess_handler = function(tbl, is_async, cb)
+			if tbl.args and tbl.args[1] == "curl" then
+				cb(true, { status = 0, stdout = '{"data":[{"id":"qwen3-4b"}]}' })
+			end
+			return nil
+		end
+		env.messages["open-settings"]()
+		env.input_calls[#env.input_calls].cfg.submit(15)
+		local picker = env.input_calls[#env.input_calls].cfg
+		t.eq(picker.prompt, "llama.cpp model:")
+		t.eq(picker.items[1], "qwen3-4b")
+		t.eq(picker.items[2], "(server default)")
+	end)
 end

@@ -28,8 +28,8 @@ local opts = {
 
 	-- translation
 	mode_on_start = "off", -- off / dict / ondemand / always / ocr
-	provider = "mymemory", -- mymemory / google / duckduckgo / lingva / libretranslate / deepl / yandex / ollama
-	word_provider = "cambridge", -- tureng / cambridge / wiktionary / reverso / ollama
+	provider = "mymemory", -- mymemory / google / duckduckgo / lingva / libretranslate / deepl / yandex / ollama / llamacpp
+	word_provider = "cambridge", -- tureng / cambridge / wiktionary / reverso / ollama / llamacpp
 	lang_from = "en",
 	lang_to = "tr",
 
@@ -129,6 +129,12 @@ local opts = {
 	ollama_prompt = "",
 	ollama_api_key = "",
 	ollama_think = false,
+	llamacpp_url = "http://127.0.0.1:8080",
+	llamacpp_model = "",
+	llamacpp_timeout = 30,
+	llamacpp_prompt = "",
+	llamacpp_api_key = "",
+	llamacpp_think = false,
 
 	-- baidu ocr credentials: cloud account and app keys
 	baiduocr_api_key = "",
@@ -142,6 +148,7 @@ local opts = {
 	yandex_api_path = "",
 	yandex_folder_id_path = "",
 	ollama_api_path = "",
+	llamacpp_api_path = "",
 	baiduocr_api_path = "",
 	baiduocr_secret_path = "",
 }
@@ -156,6 +163,7 @@ local SECRET_PATHS = {
 	yandex_api_key = "yandex_api_path",
 	yandex_folder_id = "yandex_folder_id_path",
 	ollama_api_key = "ollama_api_path",
+	llamacpp_api_key = "llamacpp_api_path",
 	baiduocr_api_key = "baiduocr_api_path",
 	baiduocr_secret_key = "baiduocr_secret_path",
 }
@@ -252,6 +260,8 @@ local function format_provider_error(err)
 	then
 		if opts.provider == "ollama" then
 			return "ollama: cannot connect to " .. tostring(opts.ollama_url or "http://127.0.0.1:11434")
+		elseif opts.provider == "llamacpp" then
+			return "llamacpp: cannot connect to " .. tostring(opts.llamacpp_url or "http://127.0.0.1:8080")
 		end
 		return tostring(opts.provider) .. ": cannot connect"
 	end
@@ -1741,6 +1751,7 @@ menu.init(opts, {
 	swap_languages = swap_languages,
 	clear_cache = clear_cache_action,
 	list_ollama_models = providers.list_ollama_models,
+	list_llamacpp_models = providers.list_llamacpp_models,
 	rebuild_hover = function()
 		hover.sub = nil
 		hover.layout = nil

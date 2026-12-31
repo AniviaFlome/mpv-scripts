@@ -362,15 +362,19 @@ function M.report_quota(err, provider)
 	return true
 end
 
+local function is_local_llm(provider)
+	return provider == "ollama" or provider == "llamacpp"
+end
+
 local function prefetch_step()
 	if not opts.prefetch or #tl.entries == 0 then
 		return
 	end
-	local max_conc = (opts.provider == "ollama") and 1 or (opts.prefetch_concurrency or 2)
+	local max_conc = is_local_llm(opts.provider) and 1 or (opts.prefetch_concurrency or 2)
 	if tl.active >= max_conc then
 		return
 	end
-	if opts.provider == "ollama" and providers.has_live_request() then
+	if is_local_llm(opts.provider) and providers.has_live_request() then
 		mp.add_timeout(0.5, prefetch_step)
 		return
 	end

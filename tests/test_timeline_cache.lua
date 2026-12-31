@@ -218,4 +218,55 @@ return function(t)
 		env2.advance(0.1)
 		t.eq(#ffmpeg_cbs, 2, "stale ffmpeg callback must not clear tl.loading and trigger duplicate extraction")
 	end)
+
+	t.test("llamacpp cache key scoping and single-concurrency prefetch yielding", function()
+		local env, opts, timeline, providers, cache = setup_timeline({
+			provider = "llamacpp",
+			llamacpp_url = "http://127.0.0.1:8080",
+			llamacpp_model = "",
+			prefetch = true,
+			prefetch_concurrency = 3,
+			prefetch_ahead = 5,
+		})
+		t.eq(cache.lookup_cache_key("sentence", "hi"), "llamacpp|sentence|en>tr|hi")
+		opts.llamacpp_model = " qwen3 "
+		t.eq(cache.lookup_cache_key("sentence", "hi"), "llamacpp:qwen3|sentence|en>tr|hi")
+
+		local ext_dir = "/tmp/mpv-tl-llama-" .. tostring(os.time())
+		os.execute("mkdir -p " .. ext_dir)
+		local sub_path = ext_dir .. "/ep.srt"
+		local f = assert(io.open(sub_path, "w"))
+		f:write("1\n00:00:01,000 --> 00:00:02,000\nLine one\n\n2\n00:00:03,000 --> 00:00:04,000\nLine two\n")
+		f:close()
+
+		env.props["track-list"] = {
+			{ type = "sub", id = 1, selected = true, external = true, ["external-filename"] = sub_path },
+		}
+
+		local cbs = {}
+		env.subprocess_handler = function(tbl, is_async, cb)
+			if tbl.args and tbl.args[1] == "curl" then
+				cbs[#cbs + 1] = cb
+			end
+			return nil
+		end
+
+		-- Live request in flight -> prefetch must yield
+		providers.lookup("sentence", "live line", function() end)
+		t.eq(providers.has_live_request(), true)
+		t.eq(#cbs, 1)
+
+		timeline.schedule_reload(0.05)
+		env.advance(0.1)
+		t.eq(#cbs, 1, "prefetch must yield while llamacpp live request is inflight")
+
+		-- Finish live request -> next retry fires exactly 1 prefetch request despite prefetch_concurrency=3
+		cbs[1](true, { status = 0, stdout = '{"choices":[{"message":{"content":"canli"}}]}' })
+		t.eq(providers.has_live_request(), false)
+		env.advance(0.6)
+		t.eq(#cbs, 2, "llamacpp prefetch must cap concurrency to 1")
+
+		os.remove(sub_path)
+		os.execute("rmdir " .. ext_dir .. " 2>/dev/null || true")
+	end)
 end

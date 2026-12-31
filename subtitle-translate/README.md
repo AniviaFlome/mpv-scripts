@@ -56,8 +56,8 @@ Translation
 | `lang_from` | `en` | |
 | `lang_to` | `tr` | |
 | `mode_on_start` | `off` | `off` / `dict` / `ondemand` / `always` / `ocr` |
-| `provider` | `mymemory` | `mymemory` / `google` / `duckduckgo` / `lingva` / `libretranslate` / `deepl` / `yandex` / `ollama` |
-| `word_provider` | `cambridge` | `tureng` / `cambridge` / `wiktionary` / `reverso` / `ollama` |
+| `provider` | `mymemory` | `mymemory` / `google` / `duckduckgo` / `lingva` / `libretranslate` / `deepl` / `yandex` / `ollama` / `llamacpp` |
+| `word_provider` | `cambridge` | `tureng` / `cambridge` / `wiktionary` / `reverso` / `ollama` / `llamacpp` |
 
 Panel
 
@@ -169,7 +169,19 @@ Ollama (local or remote LLM)
 | `ollama_api_key` | _(empty)_ | Optional Bearer token for remote/proxied Ollama |
 | `ollama_api_path` | _(empty)_ | Path for the secret |
 
-`mymemory` (without email), `google`, `duckduckgo`, and local `ollama` need no credentials.
+llama.cpp / OpenAI-compatible local AI (`llama-server`, `llama-swap`, LM Studio, vLLM, LocalAI)
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `llamacpp_url` | `http://127.0.0.1:8080` | Server URL (trailing `/v1` is handled automatically) |
+| `llamacpp_model` | _(empty)_ | Optional model ID (omit for single-model `llama-server`; required or pick in `Ctrl+p` for `llama-swap` / multi-model servers) |
+| `llamacpp_timeout` | `30` | Request timeout in seconds (raise e.g. to `90` when `llama-swap` cold-loads large models) |
+| `llamacpp_prompt` | _(empty)_ | Optional prompt template (`{from}`, `{to}`, `{from_code}`, `{to_code}`, `{text}`) |
+| `llamacpp_think` | `no` | Enable model thinking traces (`no` sends `"chat_template_kwargs":{"enable_thinking":false}`; set `yes` if a strict server rejects it) |
+| `llamacpp_api_key` | _(empty)_ | Optional Bearer token for authenticated/proxied servers |
+| `llamacpp_api_path` | _(empty)_ | Path for the secret |
+
+`mymemory` (without email), `google`, `duckduckgo`, local `ollama`, and local `llamacpp` need no credentials.
 
 ## OCR
 

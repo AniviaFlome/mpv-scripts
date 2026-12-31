@@ -438,7 +438,7 @@ providers.yandex = {
 	end,
 }
 
-local OLLAMA_LANGS = {
+local LLM_LANGS = {
 	en = "English",
 	tr = "Turkish",
 	de = "German",
@@ -471,18 +471,18 @@ local OLLAMA_LANGS = {
 	bg = "Bulgarian",
 }
 
-local function ollama_lang_name(code)
+local function llm_lang_name(code)
 	local c = util.trim(tostring(code or "")):lower()
 	local base = c:match("^([a-z]+)") or c
-	return OLLAMA_LANGS[c] or OLLAMA_LANGS[base] or code
+	return LLM_LANGS[c] or LLM_LANGS[base] or code
 end
 
-local function build_ollama_prompt(text)
+local function build_llm_prompt(text, custom_prompt)
 	local from_code = sanitize_lang(opts.lang_from, "auto")
 	local to_code = sanitize_lang(opts.lang_to, "en")
-	local from_name = from_code == "auto" and "source" or ollama_lang_name(from_code)
-	local to_name = ollama_lang_name(to_code)
-	local custom = type(opts.ollama_prompt) == "string" and util.trim(opts.ollama_prompt) or ""
+	local from_name = from_code == "auto" and "source" or llm_lang_name(from_code)
+	local to_name = llm_lang_name(to_code)
+	local custom = type(custom_prompt) == "string" and util.trim(custom_prompt) or ""
 	if custom ~= "" then
 		local out = custom
 			:gsub("{from_code}", function()
@@ -538,6 +538,15 @@ local function build_ollama_prompt(text)
 		.. text
 end
 
+local function strip_think_tags(content)
+	content = content:gsub("<think>.-</think>", "")
+	return util.trim(content)
+end
+
+local function build_ollama_prompt(text)
+	return build_llm_prompt(text, opts.ollama_prompt)
+end
+
 local function parse_ollama(body)
 	local data = utils.parse_json(body)
 	if type(data) ~= "table" then
@@ -556,8 +565,7 @@ local function parse_ollama(body)
 		return nil, "ollama returned no translation"
 	end
 	-- Strip optional reasoning traces from thinking-capable models
-	content = content:gsub("<think>.-</think>", "")
-	content = util.trim(content)
+	content = strip_think_tags(content)
 	if content == "" then
 		return nil, "ollama returned no translation"
 	end
@@ -586,11 +594,11 @@ local function parse_ollama_tags(body)
 	return out
 end
 
-local function build_ollama_word_prompt(word)
+local function build_llm_word_prompt(word)
 	local from_code = sanitize_lang(opts.lang_from, "auto")
 	local to_code = sanitize_lang(opts.lang_to, "en")
-	local from_name = from_code == "auto" and "the source language" or (ollama_lang_name(from_code) .. " (" .. from_code .. ")")
-	local to_name = ollama_lang_name(to_code) .. " (" .. to_code .. ")"
+	local from_name = from_code == "auto" and "the source language" or (llm_lang_name(from_code) .. " (" .. from_code .. ")")
+	local to_name = llm_lang_name(to_code) .. " (" .. to_code .. ")"
 	return "You are a concise bilingual dictionary from "
 		.. from_name
 		.. " to "
@@ -599,11 +607,7 @@ local function build_ollama_word_prompt(word)
 		.. word
 end
 
-local function parse_ollama_word(body)
-	local content, err = parse_ollama(body)
-	if not content then
-		return nil, err
-	end
+local function parse_llm_word_content(content, provider_name)
 	content = content:gsub("```[%w_-]*%s*", ""):gsub("```", "")
 	local lines = {}
 	for line in (content .. "\n"):gmatch("([^\r\n]*)\r?\n") do
@@ -616,9 +620,17 @@ local function parse_ollama_word(body)
 		end
 	end
 	if #lines == 0 then
-		return nil, "ollama returned no dictionary results"
+		return nil, provider_name .. " returned no dictionary results"
 	end
 	return { lines = lines }
+end
+
+local function parse_ollama_word(body)
+	local content, err = parse_ollama(body)
+	if not content then
+		return nil, err
+	end
+	return parse_llm_word_content(content, "ollama")
 end
 
 local function ollama_chat(prompt, cb)
@@ -676,7 +688,7 @@ providers.ollama = {
 		end)
 	end,
 	word = function(word, cb)
-		local prompt = build_ollama_word_prompt(word)
+		local prompt = build_llm_word_prompt(word)
 		ollama_chat(prompt, function(resp, err)
 			if not resp then
 				cb(nil, err)
@@ -709,6 +721,163 @@ function M.list_ollama_models(cb)
 			return
 		end
 		cb(parse_ollama_tags(resp))
+	end)
+end
+
+local function llamacpp_endpoint(suffix)
+	local base = type(opts.llamacpp_url) == "string" and util.trim(opts.llamacpp_url) or ""
+	if base == "" then
+		base = "http://127.0.0.1:8080"
+	end
+	base = base:gsub("/+$", "")
+	if base:sub(-3) == "/v1" then
+		return base .. suffix
+	end
+	return base .. "/v1" .. suffix
+end
+
+local function parse_llamacpp(body)
+	local data = utils.parse_json(body)
+	if type(data) ~= "table" then
+		return nil, "invalid response from llamacpp"
+	end
+	if data.error then
+		local msg = (type(data.error) == "table" and data.error.message) or data.error
+		return nil, "llamacpp: " .. tostring(msg)
+	end
+	local content = nil
+	if type(data.choices) == "table" and type(data.choices[1]) == "table" then
+		local first = data.choices[1]
+		if type(first.message) == "table" and type(first.message.content) == "string" then
+			content = first.message.content
+		elseif type(first.text) == "string" then
+			content = first.text
+		end
+	end
+	if type(content) ~= "string" then
+		return nil, "llamacpp returned no translation"
+	end
+	content = strip_think_tags(content)
+	if content == "" then
+		return nil, "llamacpp returned no translation"
+	end
+	return content
+end
+
+local function parse_llamacpp_word(body)
+	local content, err = parse_llamacpp(body)
+	if not content then
+		return nil, err
+	end
+	return parse_llm_word_content(content, "llamacpp")
+end
+
+local function parse_llamacpp_models(body)
+	local data = utils.parse_json(body)
+	if type(data) ~= "table" then
+		return nil
+	end
+	local out = {}
+	local seen = {}
+	local function add(name)
+		if type(name) == "string" and name ~= "" and not seen[name] then
+			seen[name] = true
+			out[#out + 1] = name
+		end
+	end
+	if type(data.data) == "table" then
+		for _, m in ipairs(data.data) do
+			if type(m) == "table" then
+				add(m.id)
+			end
+		end
+	end
+	if #out == 0 and type(data.models) == "table" then
+		for _, m in ipairs(data.models) do
+			if type(m) == "table" then
+				add(m.name or m.model or m.id)
+			end
+		end
+	end
+	if #out == 0 then
+		return nil
+	end
+	return out
+end
+
+local function llamacpp_chat(prompt, cb)
+	local model = type(opts.llamacpp_model) == "string" and util.trim(opts.llamacpp_model) or ""
+	local body = "{"
+	if model ~= "" then
+		body = body .. '"model":' .. json_quote(model) .. ","
+	end
+	body = body
+		.. '"messages":[{"role":"user","content":'
+		.. json_quote(prompt)
+		.. '}],"temperature":0,"stream":false'
+	if opts.llamacpp_think ~= true then
+		body = body .. ',"chat_template_kwargs":{"enable_thinking":false}'
+	end
+	body = body .. "}"
+	local headers = { "Content-Type: application/json" }
+	local api_key = type(opts.llamacpp_api_key) == "string" and util.trim(opts.llamacpp_api_key) or ""
+	if api_key ~= "" then
+		headers[#headers + 1] = "Authorization: Bearer " .. api_key
+	end
+	local timeout = tonumber(opts.llamacpp_timeout) or 30
+	if timeout < 1 then
+		timeout = 30
+	end
+	local method_label = model ~= "" and ("POST llamacpp (" .. model .. ")") or "POST llamacpp"
+	http_request({
+		url = llamacpp_endpoint("/chat/completions"),
+		method_label = method_label,
+		headers = headers,
+		body = body,
+		timeout = timeout,
+	}, cb)
+end
+
+providers.llamacpp = {
+	sentence = function(text, cb)
+		local prompt = build_llm_prompt(text, opts.llamacpp_prompt)
+		llamacpp_chat(prompt, function(resp, err)
+			if not resp then
+				cb(nil, err)
+				return
+			end
+			cb(parse_llamacpp(resp))
+		end)
+	end,
+	word = function(word, cb)
+		local prompt = build_llm_word_prompt(word)
+		llamacpp_chat(prompt, function(resp, err)
+			if not resp then
+				cb(nil, err)
+				return
+			end
+			cb(parse_llamacpp_word(resp))
+		end)
+	end,
+}
+
+function M.list_llamacpp_models(cb)
+	local headers = nil
+	local api_key = type(opts.llamacpp_api_key) == "string" and util.trim(opts.llamacpp_api_key) or ""
+	if api_key ~= "" then
+		headers = { "Authorization: Bearer " .. api_key }
+	end
+	http_request({
+		url = llamacpp_endpoint("/models"),
+		method_label = "GET llamacpp models",
+		headers = headers,
+		timeout = 3,
+	}, function(resp, err)
+		if not resp then
+			cb(nil, err)
+			return
+		end
+		cb(parse_llamacpp_models(resp))
 	end)
 end
 
@@ -890,6 +1059,11 @@ lookup_word_via = function(source, word, cb)
 		local model = util.trim(opts.ollama_model)
 		if model ~= "" then
 			prov_key = "ollama:" .. model
+		end
+	elseif source == "llamacpp" and opts and type(opts.llamacpp_model) == "string" then
+		local model = util.trim(opts.llamacpp_model)
+		if model ~= "" then
+			prov_key = "llamacpp:" .. model
 		end
 	end
 	local key = "wordprov|" .. prov_key .. "|" .. opts.lang_from .. ">" .. opts.lang_to .. "|" .. word
@@ -1319,6 +1493,9 @@ M.parse = {
 	ollama = parse_ollama,
 	ollama_word = parse_ollama_word,
 	ollama_tags = parse_ollama_tags,
+	llamacpp = parse_llamacpp,
+	llamacpp_word = parse_llamacpp_word,
+	llamacpp_models = parse_llamacpp_models,
 	duckduckgo = parse_duckduckgo,
 	duckduckgo_vqd = parse_ddg_vqd,
 	cambridge_suggest = parse_cambridge_suggest,

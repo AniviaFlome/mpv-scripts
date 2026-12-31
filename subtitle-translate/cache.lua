@@ -245,6 +245,11 @@ function M.lookup_cache_key(kind, text, provider_name)
 		if model ~= "" then
 			prov = "ollama:" .. model
 		end
+	elseif prov == "llamacpp" and opts and type(opts.llamacpp_model) == "string" then
+		local model = util.trim(opts.llamacpp_model)
+		if model ~= "" then
+			prov = "llamacpp:" .. model
+		end
 	end
 	return prov
 		.. "|"
